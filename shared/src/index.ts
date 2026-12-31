@@ -230,6 +230,7 @@ export interface ExcelPreviewRow {
   serial: string;
   name: string;
   partNumber: string;
+  manufacturer: string;
   packageType: string;
   marking: string;
   categoryName: string;

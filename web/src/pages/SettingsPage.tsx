@@ -57,6 +57,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ actor, categories, o
   const [excelPreview, setExcelPreview] = useState<ExcelImportPreview | null>(null);
   const [excelLoading, setExcelLoading] = useState(false);
   const [excelCommitting, setExcelCommitting] = useState(false);
+  const [templateDownloading, setTemplateDownloading] = useState<'sample' | 'empty' | null>(null);
   const [skipDuplicates, setSkipDuplicates] = useState(true);
   const [excelResult, setExcelResult] = useState<{ imported: number; skipped: number; imagesAttached: number; warnings: string[] } | null>(null);
   const [excelError, setExcelError] = useState('');
@@ -154,6 +155,26 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ actor, categories, o
     if (!window.confirm('确定吊销该智能体密钥？吊销后使用该密钥的智能体将立刻无法访问。')) return;
     await api.revokeToken(id);
     await loadTokens();
+  }
+
+  async function handleDownloadExcelTemplate(empty: boolean) {
+    setTemplateDownloading(empty ? 'empty' : 'sample');
+    setExcelError('');
+    try {
+      const { blob, fileName } = await api.downloadExcelTemplate(empty);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setExcelError(err instanceof Error ? err.message : '下载模板失败');
+    } finally {
+      setTemplateDownloading(null);
+    }
   }
 
   async function handleExcelSelected(file: File | null) {
@@ -592,23 +613,76 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ actor, categories, o
           {tab === 'excel' && (
             <div className="pv-card p-5 space-y-4">
               <div>
-                <h3 className="text-sm font-semibold text-[var(--ink-primary)]">现有元器件库存 Excel（含照片大图）一键迁移</h3>
+                <h3 className="text-sm font-semibold text-[var(--ink-primary)]">Excel 批量导入 / 迁移（支持含照片大图）</h3>
                 <p className="text-xs text-[var(--ink-muted)] mt-1 leading-relaxed">
-                  专为你的双表结构（<code className="font-mono-tech">元器件库</code> + <code className="font-mono-tech">照片大图</code> 超链接锚点）设计：自动解析型号、封装、丝印、待确认标记、带单位或特殊数量（如 <code className="font-mono-tech">5条</code> / <code className="font-mono-tech">齐全</code> / <code className="font-mono-tech">每色10，共40</code>），并自动提取全部内嵌大图去重入库。
+                  可先下载标准 <code className="font-mono-tech">.xlsx</code> 导入模板按列填写（亦完全兼容原有{' '}
+                  <code className="font-mono-tech">元器件库</code> + <code className="font-mono-tech">照片大图</code> 8 列双表结构）：自动解析厂商、封装、丝印、分类、库位、待确认标记、带单位或特殊数量（如{' '}
+                  <code className="font-mono-tech">5条</code> / <code className="font-mono-tech">齐全</code> /{' '}
+                  <code className="font-mono-tech">每色10，共40</code>），并自动提取超链接关联的内嵌大图去重入库。
                 </p>
+              </div>
+
+              <div className="p-3.5 rounded-lg bg-[var(--bg-subtle)] border border-[var(--border-color)] space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2.5">
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-[var(--ink-primary)]">第一步：下载标准导入模板 (.xlsx)</div>
+                    <div className="text-[11px] text-[var(--ink-muted)] mt-0.5">
+                      内含 <code className="font-mono-tech">元器件库</code>、<code className="font-mono-tech">照片大图</code> 与{' '}
+                      <code className="font-mono-tech">填写说明</code>（自动附带当前账号可用分类名称一览；含示例版导入前请删除或替换示例行）。
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      disabled={templateDownloading !== null}
+                      onClick={() => handleDownloadExcelTemplate(false)}
+                      className="pv-btn-primary px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      {templateDownloading === 'sample' ? '正在生成...' : '下载模板（含示例）'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={templateDownloading !== null}
+                      onClick={() => handleDownloadExcelTemplate(true)}
+                      className="pv-btn-ghost px-3 py-1.5 text-xs inline-flex items-center gap-1.5"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      {templateDownloading === 'empty' ? '正在生成...' : '下载空白模板'}
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--ink-secondary)] pt-2 border-t border-[var(--border-color)]">
+                  <span className="text-[var(--ink-muted)]">模板列说明：</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] font-medium">元件*</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--accent-soft)] text-[var(--accent)] font-medium">型号/规格*</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border-color)] text-[var(--ink-secondary)]">厂商</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border-color)] text-[var(--ink-secondary)]">封装</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border-color)] text-[var(--ink-secondary)]">丝印</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border-color)] text-[var(--ink-secondary)]">分类（留空自动识别）</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border-color)] text-[var(--ink-secondary)]">数量</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border-color)] text-[var(--ink-secondary)]">库位</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border-color)] text-[var(--ink-secondary)]">备注</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border-color)] text-[var(--ink-secondary)]">记录日期</span>
+                  <span className="px-1.5 py-0.5 rounded bg-[var(--surface)] border border-[var(--border-color)] text-[var(--ink-secondary)]">照片（超链接到照片大图）</span>
+                </div>
               </div>
 
               <label className="flex flex-col items-center justify-center border border-dashed border-[var(--border-strong)] rounded-lg py-7 px-4 cursor-pointer hover:border-[var(--accent)] hover:bg-[var(--surface-2)] transition-colors">
                 <FileSpreadsheet className="w-7 h-7 text-[var(--text-muted)] mb-2" />
                 <span className="text-sm font-medium text-[var(--ink-primary)]">
-                  {excelFile ? excelFile.name : '点击选择 .xlsx 元器件库存表'}
+                  {excelFile ? excelFile.name : '第二步：点击选择填写好的 .xlsx 元器件库存表'}
                 </span>
                 <span className="text-xs text-[var(--ink-muted)] mt-1">先解析预览每一行与关联照片数量，确认无误后再写入数据库</span>
                 <input
                   type="file"
                   accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
                   className="hidden"
-                  onChange={(e) => handleExcelSelected(e.target.files?.[0] ?? null)}
+                  onChange={(e) => {
+                    const selected = e.target.files?.[0] ?? null;
+                    e.target.value = '';
+                    void handleExcelSelected(selected);
+                  }}
                 />
               </label>
 
@@ -656,75 +730,88 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ actor, categories, o
                     </div>
                   )}
 
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <label className="flex items-center gap-2 text-xs text-[var(--ink-secondary)] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={skipDuplicates}
-                        onChange={(e) => setSkipDuplicates(e.target.checked)}
-                        className="rounded accent-[var(--accent)]"
-                      />
-                      自动跳过库中已存在的同名同型号元件（防止重复导入）
-                    </label>
-                    <button
-                      type="button"
-                      disabled={excelCommitting}
-                      onClick={handleCommitExcel}
-                      className="pv-btn-primary px-4 py-2 text-xs"
-                    >
-                      {excelCommitting ? '正在写入数据库与图片...' : '确认迁移导入'}
-                    </button>
-                  </div>
+                  {excelPreview.totalRows === 0 ? (
+                    <div className="p-4 rounded-lg bg-[var(--bg-subtle)] text-xs text-[var(--ink-muted)] text-center">
+                      当前工作表「{excelPreview.sheetName}」未解析到有效元件行（除表头外为空），请按模板填写「元件」或「型号/规格」后重新上传。
+                    </div>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <label className="flex items-center gap-2 text-xs text-[var(--ink-secondary)] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={skipDuplicates}
+                            onChange={(e) => setSkipDuplicates(e.target.checked)}
+                            className="rounded accent-[var(--accent)]"
+                          />
+                          自动跳过库中已存在的同名同型号元件（防止重复导入）
+                        </label>
+                        <button
+                          type="button"
+                          disabled={excelCommitting}
+                          onClick={handleCommitExcel}
+                          className="pv-btn-primary px-4 py-2 text-xs"
+                        >
+                          {excelCommitting ? '正在写入数据库与图片...' : '确认迁移导入'}
+                        </button>
+                      </div>
 
-                  <div className="border border-[var(--border-color)] rounded-lg overflow-auto max-h-80">
-                    <table className="w-full text-left text-xs border-collapse">
-                      <thead className="bg-[var(--bg-subtle)] sticky top-0 text-[11px] text-[var(--ink-secondary)]">
-                        <tr>
-                          <th className="py-2 px-2.5">#</th>
-                          <th className="py-2 px-2.5">元件 / 型号</th>
-                          <th className="py-2 px-2.5">自动分类</th>
-                          <th className="py-2 px-2.5">数量</th>
-                          <th className="py-2 px-2.5">丝印 / 状态</th>
-                          <th className="py-2 px-2.5">照片匹配</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[var(--border-color)]">
-                        {excelPreview.rows.map((r) => (
-                          <tr key={r.rowIndex} className={r.duplicateMatchId ? 'opacity-60' : ''}>
-                            <td className="py-1.5 px-2.5 font-mono-tech text-[var(--ink-muted)]">{r.serial || r.rowIndex}</td>
-                            <td className="py-1.5 px-2.5">
-                              <div className="font-medium text-[var(--ink-primary)]">{r.name}</div>
-                              <div className="font-mono-tech text-[11px] text-[var(--ink-secondary)]">
-                                {r.partNumber} {r.packageType ? `· ${r.packageType}` : ''}
-                              </div>
-                            </td>
-                            <td className="py-1.5 px-2.5 text-[var(--ink-secondary)]">{r.categoryName}</td>
-                            <td className="py-1.5 px-2.5 font-mono-tech">
-                              {r.stockNote
-                                ? r.quantity !== null
-                                  ? `${r.quantity}${r.quantityUnit} (${r.stockNote})`
-                                  : r.stockNote
-                                : `${r.quantity ?? 0} ${r.quantityUnit}`}
-                            </td>
-                            <td className="py-1.5 px-2.5 space-x-1">
-                              {r.marking && <span className="font-mono-tech px-1 rounded pv-badge-neutral">{r.marking}</span>}
-                              {r.needsVerification && <span className="px-1 rounded pv-badge-warning">待核实</span>}
-                              {r.duplicateMatchId && <span className="px-1 rounded pv-badge-neutral">已存在</span>}
-                            </td>
-                            <td className="py-1.5 px-2.5">
-                              {r.imageFound ? (
-                                <span className="text-[var(--ok-ink)]">✓ {r.imageRef}</span>
-                              ) : r.imageRef ? (
-                                <span className="text-[var(--warn-ink)]">未找到图</span>
-                              ) : (
-                                <span className="text-[var(--ink-muted)]">-</span>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                      <div className="border border-[var(--border-color)] rounded-lg overflow-auto max-h-80">
+                        <table className="w-full text-left text-xs border-collapse">
+                          <thead className="bg-[var(--bg-subtle)] sticky top-0 text-[11px] text-[var(--ink-secondary)]">
+                            <tr>
+                              <th className="py-2 px-2.5">#</th>
+                              <th className="py-2 px-2.5">元件 / 型号</th>
+                              <th className="py-2 px-2.5">分类 / 库位</th>
+                              <th className="py-2 px-2.5">数量</th>
+                              <th className="py-2 px-2.5">丝印 / 状态</th>
+                              <th className="py-2 px-2.5">照片匹配</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-[var(--border-color)]">
+                            {excelPreview.rows.map((r) => (
+                              <tr key={r.rowIndex} className={r.duplicateMatchId ? 'opacity-60' : ''}>
+                                <td className="py-1.5 px-2.5 font-mono-tech text-[var(--ink-muted)]">{r.serial || r.rowIndex}</td>
+                                <td className="py-1.5 px-2.5">
+                                  <div className="font-medium text-[var(--ink-primary)]">{r.name}</div>
+                                  <div className="font-mono-tech text-[11px] text-[var(--ink-secondary)]">
+                                    {[r.partNumber, r.packageType, r.manufacturer].filter(Boolean).join(' · ')}
+                                  </div>
+                                </td>
+                                <td className="py-1.5 px-2.5 text-[var(--ink-secondary)]">
+                                  <div>{r.categoryName}</div>
+                                  {r.location && (
+                                    <div className="font-mono-tech text-[11px] text-[var(--ink-muted)]">{r.location}</div>
+                                  )}
+                                </td>
+                                <td className="py-1.5 px-2.5 font-mono-tech">
+                                  {r.stockNote
+                                    ? r.quantity !== null
+                                      ? `${r.quantity}${r.quantityUnit} (${r.stockNote})`
+                                      : r.stockNote
+                                    : `${r.quantity ?? 0} ${r.quantityUnit}`}
+                                </td>
+                                <td className="py-1.5 px-2.5 space-x-1">
+                                  {r.marking && <span className="font-mono-tech px-1 rounded pv-badge-neutral">{r.marking}</span>}
+                                  {r.needsVerification && <span className="px-1 rounded pv-badge-warning">待核实</span>}
+                                  {r.duplicateMatchId && <span className="px-1 rounded pv-badge-neutral">已存在</span>}
+                                </td>
+                                <td className="py-1.5 px-2.5">
+                                  {r.imageFound ? (
+                                    <span className="text-[var(--ok-ink)]">✓ {r.imageRef}</span>
+                                  ) : r.imageRef ? (
+                                    <span className="text-[var(--warn-ink)]">未找到图</span>
+                                  ) : (
+                                    <span className="text-[var(--ink-muted)]">-</span>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </>
+                  )}
                 </div>
               )}
             </div>

@@ -52,6 +52,23 @@ export function createSettingsRouter(
 
   // ---- Built-in Excel (.xlsx) Migration Importer ----
 
+  router.get('/excel-import/template', auth.requireAuth({ webOnly: true }), async (req, res) => {
+    const empty = req.query.empty === '1' || req.query.empty === 'true';
+    try {
+      const buffer = await excelImport.generateTemplate(req.actor!.userId, { empty });
+      const fileName = empty ? 'PartVault-元器件导入空白模板.xlsx' : 'PartVault-元器件导入模板.xlsx';
+      const fallbackName = empty ? 'partvault-import-template-empty.xlsx' : 'partvault-import-template.xlsx';
+      const encodedName = encodeURIComponent(fileName);
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="${fallbackName}"; filename*=UTF-8''${encodedName}`);
+      res.setHeader('Cache-Control', 'private, no-store');
+      res.setHeader('Vary', 'Cookie, Authorization');
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   router.post('/excel-import/preview', auth.requireAuth({ webOnly: true }), excelUpload.single('file'), async (req, res) => {
     if (!req.file) {
       res.status(400).json({ error: '请上传 .xlsx 文件' });

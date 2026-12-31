@@ -226,6 +226,22 @@ export const api = {
     request<OfficialDomain>('/api/v1/settings/domains', { method: 'POST', body: JSON.stringify(body) }),
   deleteDomain: (id: string) => request<{ ok: boolean }>(`/api/v1/settings/domains/${id}`, { method: 'DELETE' }),
   getSkillDoc: () => request<{ content: string }>('/api/v1/settings/skill'),
+  downloadExcelTemplate: async (empty = false): Promise<{ blob: Blob; fileName: string }> => {
+    const url = `/api/v1/settings/excel-import/template${empty ? '?empty=1' : ''}`;
+    const res = await fetch(url, { credentials: 'include' });
+    if (res.status === 401) {
+      onUnauthorizedHandler?.();
+    }
+    if (!res.ok) {
+      const contentType = res.headers.get('content-type') || '';
+      const data = contentType.includes('application/json') ? await res.json() : await res.text();
+      const msg = typeof data === 'object' && data && 'error' in data ? String(data.error) : `下载模板失败 (${res.status})`;
+      throw new ApiError(msg, res.status);
+    }
+    const blob = await res.blob();
+    const defaultName = empty ? 'PartVault-元器件导入空白模板.xlsx' : 'PartVault-元器件导入模板.xlsx';
+    return { blob, fileName: defaultName };
+  },
   previewExcelImport: (file: File) => {
     const fd = new FormData();
     fd.append('file', file);

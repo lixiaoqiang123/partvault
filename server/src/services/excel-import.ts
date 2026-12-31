@@ -23,6 +23,30 @@ interface ParsedWorkbookResult {
   uniqueImagesFound: number;
 }
 
+interface CategoryLookupRow {
+  id: string;
+  seed_key: string | null;
+  name: string;
+  parent_id: string | null;
+  default_needs_datasheet: number;
+}
+
+interface ColumnMapping {
+  serial: string | null;
+  name: string | null;
+  spec: string | null;
+  manufacturer: string | null;
+  pkg: string | null;
+  marking: string | null;
+  category: string | null;
+  qty: string | null;
+  note: string | null;
+  location: string | null;
+  remark: string | null;
+  date: string | null;
+  photo: string | null;
+}
+
 const MAX_EXCEL_ROWS = 50_000;
 const MAX_UNCOMPRESSED_BYTES = 256 * 1024 * 1024; // 256 MB total decompressed cap (Zip Bomb guard)
 
@@ -79,6 +103,15 @@ export class ExcelImportService {
     private readonly audit: AuditService,
   ) {}
 
+  public async generateTemplate(userId: string, options: { empty?: boolean } = {}): Promise<Buffer> {
+    const empty = Boolean(options.empty);
+    const userCats = this.db.all<CategoryLookupRow>(
+      'SELECT id, seed_key, name, parent_id, default_needs_datasheet FROM categories WHERE user_id = ? ORDER BY sort_order ASC, name ASC',
+      userId,
+    );
+    return buildImportTemplateXlsx(userCats, { empty });
+  }
+
   public async preview(userId: string, buffer: Buffer): Promise<ExcelImportPreview> {
     const parsed = await this.parseWorkbook(userId, buffer);
     const linkedRowsCount = parsed.rows.filter((r) => r.imageFound).length;
@@ -117,7 +150,7 @@ export class ExcelImportService {
           {
             name: row.name,
             partNumber: row.partNumber,
-            manufacturer: guessManufacturer(row.partNumber),
+            manufacturer: row.manufacturer,
             marking: row.marking,
             categoryId: row.categoryId,
             packageType: row.packageType,
@@ -205,7 +238,9 @@ export class ExcelImportService {
     });
 
     const mainSheet =
-      sheets.find((s) => s.name.includes('元器件') || s.name.includes('元件') || s.name.includes('库存')) ?? sheets[0];
+      sheets.find((s) => s.name.includes('元器件') || s.name.includes('元件') || s.name.includes('库存')) ??
+      sheets.find((s) => !s.name.includes('说明') && !s.name.includes('照片') && !s.name.includes('图')) ??
+      sheets[0];
     const photoSheet = sheets.find((s) => s.name !== mainSheet.name && (s.name.includes('照片') || s.name.includes('图'))) ?? null;
 
     // 1. Parse photo sheet labels & embedded images
@@ -251,16 +286,15 @@ export class ExcelImportService {
     }
     const hyperlinksByCell = await parseWorksheetHyperlinks(zip, mainSheet.path, mainXml, maxDataRow, budget);
 
-    // Detect header row (row 1 by default)
-    const headerRow = mainRows.get(1);
-    const colIndices = detectColumnMapping(headerRow);
+    // Detect header row (row 1 by default; if row 1 is a title banner, scan rows 1..5 for a real header row)
+    const { headerRowNum, mapping: colIndices } = findHeaderRowAndMapping(mainRows);
 
     // Build per-user category lookup (supports both legacy id and seed_key for new accounts)
-    const existingCats = this.db.all<{ id: string; seed_key: string | null; name: string; default_needs_datasheet: number }>(
-      'SELECT id, seed_key, name, default_needs_datasheet FROM categories WHERE user_id = ?',
+    const existingCats = this.db.all<CategoryLookupRow>(
+      'SELECT id, seed_key, name, parent_id, default_needs_datasheet FROM categories WHERE user_id = ? ORDER BY sort_order ASC, name ASC',
       userId,
     );
-    const catByKey = new Map<string, { id: string; name: string; default_needs_datasheet: number }>();
+    const catByKey = new Map<string, CategoryLookupRow>();
     for (const c of existingCats) {
       catByKey.set(c.id, c);
       if (c.seed_key) {
@@ -279,38 +313,66 @@ export class ExcelImportService {
     }
 
     const sortedRowNums = Array.from(mainRows.keys())
-      .filter((r) => r >= 2)
+      .filter((r) => r > headerRowNum)
       .sort((a, b) => a - b);
 
     const parsedRows: ParsedWorkbookResult['rows'] = [];
     const sortedImageRows = Array.from(photoAssetsByRow.keys()).sort((a, b) => a - b);
 
+    const cellText = (cols: Map<string, string>, col: string | null): string => (col ? (cols.get(col) ?? '').trim() : '');
+
     for (const rowNum of sortedRowNums) {
       const cols = mainRows.get(rowNum)!;
-      const serial = (cols.get(colIndices.serial) ?? '').trim();
-      const rawName = (cols.get(colIndices.name) ?? '').trim();
-      const rawSpec = (cols.get(colIndices.spec) ?? '').trim();
-      const rawPkg = normalizeDash(cols.get(colIndices.pkg) ?? '');
-      const rawQty = (cols.get(colIndices.qty) ?? '').trim();
-      const rawNote = (cols.get(colIndices.note) ?? '').trim();
-      const rawDate = parseExcelDate(cols.get(colIndices.date) ?? '');
+      const serial = cellText(cols, colIndices.serial);
+      const rawName = cellText(cols, colIndices.name);
+      const rawSpec = cellText(cols, colIndices.spec);
+      const rawManufacturer = normalizeDash(cellText(cols, colIndices.manufacturer));
+      const rawPkg = normalizeDash(cellText(cols, colIndices.pkg));
+      const rawMarking = normalizeDash(cellText(cols, colIndices.marking));
+      const rawCategory = normalizeDash(cellText(cols, colIndices.category));
+      const rawQty = cellText(cols, colIndices.qty);
+      const rawNote = cellText(cols, colIndices.note);
+      const rawLocation = normalizeDash(cellText(cols, colIndices.location));
+      const rawRemark = cellText(cols, colIndices.remark);
+      const rawDate = parseExcelDate(cellText(cols, colIndices.date));
 
       if (!rawName && !rawSpec) continue;
       const name = rawName || rawSpec;
       const partNumber = rawSpec || rawName;
+      const manufacturer = rawManufacturer || guessManufacturer(partNumber);
 
-      const marking = extractMarking(partNumber, rawNote);
+      let location = '';
+      let remark = '';
+      if (colIndices.location) {
+        location = rawLocation;
+        remark = rawRemark || rawNote;
+      } else {
+        const combinedNote = [rawNote, rawRemark].filter(Boolean).join('；');
+        const split = splitLocationAndRemark(combinedNote);
+        location = split.location;
+        remark = split.remark;
+      }
+
+      const noteTextForHints = [rawNote, rawRemark, remark].filter(Boolean).join(' ');
+      const marking = rawMarking || extractMarking(partNumber, noteTextForHints);
       const { quantity, quantityUnit, stockNote } = parseQuantityText(rawQty);
-      const { location, remark } = splitLocationAndRemark(rawNote);
-      const needsVerification = /待确认|推定|未标注/.test(`${partNumber} ${rawNote}`);
+      const needsVerification = /待确认|推定|未标注/.test(`${partNumber} ${noteTextForHints}`);
 
-      const matchedCatId = classifyCategoryId(name, partNumber);
-      const catMeta = matchedCatId ? catByKey.get(matchedCatId) : undefined;
+      const { catMeta, warning: catWarning } = resolveCategoryMeta(
+        rowNum,
+        rawCategory,
+        name,
+        partNumber,
+        existingCats,
+        catByKey,
+      );
+      if (catWarning) {
+        warnings.push(catWarning);
+      }
       const needsDatasheet = catMeta ? Boolean(catMeta.default_needs_datasheet) : true;
 
       // Resolve photo link on column H (or configured photo column)
-      const photoCellRef = `${colIndices.photo}${rowNum}`;
-      const hyperlinkTarget = hyperlinksByCell.get(photoCellRef) ?? null;
+      const hyperlinkTarget = colIndices.photo ? (hyperlinksByCell.get(`${colIndices.photo}${rowNum}`) ?? null) : null;
       let imageAsset: ParsedImageAsset | null = null;
       let imageRef: string | null = null;
 
@@ -328,9 +390,9 @@ export class ExcelImportService {
         }
       }
 
-      const imageKind: ImageKind = /订单/.test(rawNote)
+      const imageKind: ImageKind = /订单/.test(noteTextForHints)
         ? 'order_screenshot'
-        : /标签/.test(rawNote)
+        : /标签/.test(noteTextForHints)
           ? 'label'
           : 'photo';
 
@@ -341,6 +403,7 @@ export class ExcelImportService {
         serial,
         name,
         partNumber,
+        manufacturer,
         packageType: rawPkg,
         marking,
         categoryId: catMeta ? catMeta.id : null,
@@ -386,24 +449,43 @@ function extractMarking(partNumber: string, remark: string): string {
   return m ? m[1] : '';
 }
 
+const MAX_IMPORT_QUANTITY = 1_000_000_000;
+
+function parseSafeQuantityInt(digits: string): number | null {
+  const n = Number(digits);
+  if (!Number.isSafeInteger(n) || n < 0 || n > MAX_IMPORT_QUANTITY) return null;
+  return n;
+}
+
 function parseQuantityText(raw: string): { quantity: number | null; quantityUnit: string; stockNote: string } {
   const text = raw.trim();
   if (!text) return { quantity: 0, quantityUnit: '个', stockNote: '' };
 
-  if (/^\d+$/.test(text)) {
-    return { quantity: Number(text), quantityUnit: '个', stockNote: '' };
+  if (/^\d+(?:\.0+)?$/.test(text)) {
+    const intPart = text.split('.')[0];
+    const parsed = parseSafeQuantityInt(intPart);
+    if (parsed !== null) {
+      return { quantity: parsed, quantityUnit: '个', stockNote: '' };
+    }
+    return { quantity: null, quantityUnit: '个', stockNote: text };
   }
 
-  // e.g. "5条", "10套", "2包"
-  const unitMatch = text.match(/^(\d+)\s*([个条套包盒盘卷颗支根米片组]+)$/);
+  // e.g. "5条", "10套", "2包", "10只"
+  const unitMatch = text.match(/^(\d+)\s*([个条套包盒盘卷颗支根米片组只粒袋块板节]+)$/);
   if (unitMatch) {
-    return { quantity: Number(unitMatch[1]), quantityUnit: unitMatch[2], stockNote: '' };
+    const parsed = parseSafeQuantityInt(unitMatch[1]);
+    if (parsed !== null) {
+      return { quantity: parsed, quantityUnit: unitMatch[2], stockNote: '' };
+    }
   }
 
   // e.g. "每色10，共40"
   const totalMatch = text.match(/共\s*(\d+)/);
   if (totalMatch) {
-    return { quantity: Number(totalMatch[1]), quantityUnit: '个', stockNote: text };
+    const parsed = parseSafeQuantityInt(totalMatch[1]);
+    if (parsed !== null) {
+      return { quantity: parsed, quantityUnit: '个', stockNote: text };
+    }
   }
 
   // Qualitative stock e.g. "齐全"
@@ -423,7 +505,10 @@ function splitLocationAndRemark(rawNote: string): { location: string; remark: st
 function parseExcelDate(raw: string): string {
   const t = raw.trim();
   if (!t) return new Date().toISOString().slice(0, 10);
-  if (/^\d{4}-\d{1,2}-\d{1,2}/.test(t)) return t.slice(0, 10);
+  const ymd = t.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+  if (ymd) {
+    return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
+  }
   // Excel serial date number (days since 1899-12-30)
   if (/^\d+(\.\d+)?$/.test(t)) {
     const serial = Number(t);
@@ -475,30 +560,185 @@ function classifyCategoryId(name: string, spec: string): string {
   return 'cat-ic';
 }
 
-function detectColumnMapping(headerRow: Map<string, string> | undefined) {
-  const mapping = {
+function resolveCategoryMeta(
+  rowNum: number,
+  rawCategory: string,
+  name: string,
+  partNumber: string,
+  existingCats: CategoryLookupRow[],
+  catByKey: Map<string, CategoryLookupRow>,
+): { catMeta: CategoryLookupRow | undefined; warning: string | null } {
+  if (rawCategory) {
+    const needle = rawCategory.trim().toLowerCase();
+    // 1. Direct match by id, seed_key, or exact name
+    const direct =
+      catByKey.get(rawCategory.trim()) ??
+      existingCats.find((c) => c.name.trim().toLowerCase() === needle);
+    if (direct) return { catMeta: direct, warning: null };
+
+    // 2. Token match (e.g. "电源管理" -> "电源管理 (LDO / DC-DC / 充电)"), preferring child categories
+    const sortedPrefLeaf = [...existingCats].sort((a, b) => {
+      const aChild = a.parent_id ? 0 : 1;
+      const bChild = b.parent_id ? 0 : 1;
+      if (aChild !== bChild) return aChild - bChild;
+      return a.name.length - b.name.length;
+    });
+
+    const tokenMatch = sortedPrefLeaf.find((c) => {
+      const tokens = c.name
+        .toLowerCase()
+        .split(/[\/／()（）,，、\s]+/)
+        .map((t) => t.trim())
+        .filter(Boolean);
+      return tokens.includes(needle);
+    });
+    if (tokenMatch) return { catMeta: tokenMatch, warning: null };
+
+    // 3. Substring match on category name (require >= 2 chars to avoid accidental 1-letter matches like "s" -> "MOSFET")
+    if (needle.length >= 2) {
+      const subMatch = sortedPrefLeaf.find((c) => c.name.toLowerCase().includes(needle));
+      if (subMatch) return { catMeta: subMatch, warning: null };
+    }
+
+    // 4. Keyword classification on the category text itself
+    const kwId = classifyCategoryId(rawCategory, '');
+    if (kwId !== 'cat-ic' || /ic|芯片/.test(needle)) {
+      const kwCat = catByKey.get(kwId);
+      if (kwCat) return { catMeta: kwCat, warning: null };
+    }
+
+    const fallbackId = classifyCategoryId(name, partNumber);
+    const fallback = fallbackId ? catByKey.get(fallbackId) : undefined;
+    return {
+      catMeta: fallback,
+      warning: `第 ${rowNum} 行指定的分类「${rawCategory}」未在当前账号分类树中找到，已自动归类为「${fallback?.name ?? '未分类'}」`,
+    };
+  }
+
+  const matchedCatId = classifyCategoryId(name, partNumber);
+  return { catMeta: matchedCatId ? catByKey.get(matchedCatId) : undefined, warning: null };
+}
+
+function findHeaderRowAndMapping(
+  mainRows: Map<number, Map<string, string>>,
+): { headerRowNum: number; mapping: ColumnMapping } {
+  const row1 = detectColumnMapping(mainRows.get(1));
+  if (row1.matchedCount >= 2) {
+    return { headerRowNum: 1, mapping: row1.mapping };
+  }
+  // If row 1 is a title banner or empty, scan rows 2..5 for a real header row
+  for (let r = 2; r <= 5; r += 1) {
+    const candidate = detectColumnMapping(mainRows.get(r));
+    if (candidate.matchedCount >= 2) {
+      return { headerRowNum: r, mapping: candidate.mapping };
+    }
+  }
+  return { headerRowNum: 1, mapping: row1.mapping };
+}
+
+function detectColumnMapping(
+  headerRow: Map<string, string> | undefined,
+): { mapping: ColumnMapping; matchedCount: number } {
+  const legacyDefaults: ColumnMapping = {
     serial: 'A',
     name: 'B',
     spec: 'C',
+    manufacturer: null,
     pkg: 'D',
+    marking: null,
+    category: null,
     qty: 'E',
     note: 'F',
+    location: null,
+    remark: null,
     date: 'G',
     photo: 'H',
   };
-  if (!headerRow) return mapping;
+  if (!headerRow || headerRow.size === 0) return { mapping: legacyDefaults, matchedCount: 0 };
+
+  const mapping: ColumnMapping = {
+    serial: null,
+    name: null,
+    spec: null,
+    manufacturer: null,
+    pkg: null,
+    marking: null,
+    category: null,
+    qty: null,
+    note: null,
+    location: null,
+    remark: null,
+    date: null,
+    photo: null,
+  };
+
+  let matchedCount = 0;
+  const occupiedCols = new Set<string>();
+
   for (const [col, rawVal] of headerRow.entries()) {
     const val = rawVal.trim();
-    if (/序号/.test(val)) mapping.serial = col;
-    else if (/^元件$|^名称$|品类/.test(val)) mapping.name = col;
-    else if (/型号|规格/.test(val)) mapping.spec = col;
-    else if (/封装/.test(val)) mapping.pkg = col;
-    else if (/数量|库存/.test(val)) mapping.qty = col;
-    else if (/位置|备注/.test(val)) mapping.note = col;
-    else if (/日期/.test(val)) mapping.date = col;
-    else if (/照片|图片|大图/.test(val)) mapping.photo = col;
+    if (!val) continue;
+    occupiedCols.add(col);
+    const clean = val.replace(/[*＊]/g, '').replace(/[（(][^）)]*[）)]/g, '').trim();
+
+    if (!mapping.serial && /序号|^编号$|^#$/.test(clean)) {
+      mapping.serial = col;
+      matchedCount += 1;
+    } else if (
+      !mapping.name &&
+      /^(?:元器件|元件|器件|名称|name|component)$|元件名称|器件名称|物料名称|品类|品名|器件类型/i.test(clean)
+    ) {
+      mapping.name = col;
+      matchedCount += 1;
+    } else if (!mapping.spec && /型号|规格|part\s*number|mpn|料号/i.test(clean)) {
+      mapping.spec = col;
+      matchedCount += 1;
+    } else if (!mapping.manufacturer && /厂商|品牌|制造商|厂家|manufacturer/i.test(clean)) {
+      mapping.manufacturer = col;
+      matchedCount += 1;
+    } else if (!mapping.pkg && /封装|package/i.test(clean)) {
+      mapping.pkg = col;
+      matchedCount += 1;
+    } else if (!mapping.marking && /丝印|marking|印字/i.test(clean)) {
+      mapping.marking = col;
+      matchedCount += 1;
+    } else if (!mapping.category && /分类|类别|category/i.test(clean)) {
+      mapping.category = col;
+      matchedCount += 1;
+    } else if (!mapping.qty && /数量|库存|qty|quantity/i.test(clean)) {
+      mapping.qty = col;
+      matchedCount += 1;
+    } else if (!mapping.note && /位置.*备注|备注.*位置/.test(clean)) {
+      mapping.note = col;
+      matchedCount += 1;
+    } else if (!mapping.location && /库位|位置|货架|存放|盒号|location/i.test(clean)) {
+      mapping.location = col;
+      matchedCount += 1;
+    } else if (!mapping.remark && /备注|说明|remark|note/i.test(clean)) {
+      mapping.remark = col;
+      matchedCount += 1;
+    } else if (!mapping.date && /日期|时间|date/i.test(clean)) {
+      mapping.date = col;
+      matchedCount += 1;
+    } else if (!mapping.photo && /照片|图片|大图|附图|photo|image/i.test(val)) {
+      mapping.photo = col;
+      matchedCount += 1;
+    }
   }
-  return mapping;
+
+  if (matchedCount === 0) return { mapping: legacyDefaults, matchedCount: 0 };
+
+  // Preserve fallback legacy column positions only when those column slots are unoccupied by other headers
+  if (!mapping.serial && !occupiedCols.has('A')) mapping.serial = 'A';
+  if (!mapping.name && !occupiedCols.has('B')) mapping.name = 'B';
+  if (!mapping.spec && !occupiedCols.has('C')) mapping.spec = 'C';
+  if (!mapping.pkg && !occupiedCols.has('D')) mapping.pkg = 'D';
+  if (!mapping.qty && !occupiedCols.has('E')) mapping.qty = 'E';
+  if (!mapping.note && !mapping.location && !mapping.remark && !occupiedCols.has('F')) mapping.note = 'F';
+  if (!mapping.date && !occupiedCols.has('G')) mapping.date = 'G';
+  if (!mapping.photo && !occupiedCols.has('H')) mapping.photo = 'H';
+
+  return { mapping, matchedCount };
 }
 
 async function readZipBufferWithBudget(zip: JSZip, filePath: string, budget: ZipReadBudget): Promise<Buffer | null> {
@@ -587,16 +827,27 @@ function parseWorksheetCells(sheetXml: string, sharedStrings: string[]): Map<num
   const sheetData = ws?.sheetData as Record<string, unknown> | undefined;
   const rows = asArray(sheetData?.row) as Array<Record<string, unknown>>;
 
+  let lastRowNum = 0;
   for (const row of rows) {
-    const rowNum = Number(row['@_r']);
-    if (!Number.isFinite(rowNum)) continue;
+    const parsedRowNum = row['@_r'] !== undefined ? Number(row['@_r']) : lastRowNum + 1;
+    if (!Number.isFinite(parsedRowNum) || parsedRowNum < 1) continue;
+    const rowNum = Math.floor(parsedRowNum);
+    lastRowNum = rowNum;
+
     const colMap = new Map<string, string>();
     const cells = asArray(row.c) as Array<Record<string, unknown>>;
+    let lastColIdx = 0;
     for (const c of cells) {
       const ref = String(c['@_r'] || '');
       const colMatch = ref.match(/^([A-Z]+)/i);
-      if (!colMatch) continue;
-      const col = colMatch[1].toUpperCase();
+      let col: string;
+      if (colMatch) {
+        col = colMatch[1].toUpperCase();
+        lastColIdx = colLetterToIndex(col);
+      } else {
+        lastColIdx += 1;
+        col = colIndexToLetter(lastColIdx);
+      }
       const type = String(c['@_t'] || '');
       let val = '';
       if (type === 's') {
@@ -612,6 +863,14 @@ function parseWorksheetCells(sheetXml: string, sharedStrings: string[]): Map<num
     rowsMap.set(rowNum, colMap);
   }
   return rowsMap;
+}
+
+function colLetterToIndex(letters: string): number {
+  let out = 0;
+  for (let i = 0; i < letters.length; i += 1) {
+    out = out * 26 + (letters.charCodeAt(i) - 64);
+  }
+  return out;
 }
 
 async function parseWorksheetHyperlinks(
@@ -735,4 +994,577 @@ async function extractSheetImages(
 function asArray<T>(v: T | T[] | undefined | null): T[] {
   if (v === undefined || v === null) return [];
   return Array.isArray(v) ? v : [v];
+}
+
+// ---- Spec-compliant OOXML (.xlsx) Import Template Builder ----
+
+const STYLE_PLAIN = 0;
+const STYLE_HEADER_OPT = 1;
+const STYLE_HEADER_REQ = 2;
+const STYLE_BODY_TEXT_LEFT = 3;
+const STYLE_BODY_NUM_CENTER = 4;
+const STYLE_BODY_TEXT_CENTER = 5;
+const STYLE_GUIDE_SECTION = 6;
+const STYLE_GUIDE_TEXT = 7;
+const STYLE_COL_TEXT = 8;
+
+interface TemplateCellSpec {
+  value: string | number;
+  style?: number;
+}
+
+interface TemplateRowSpec {
+  cells: Array<TemplateCellSpec | null>;
+  height?: number;
+}
+
+interface TemplateColSpec {
+  width: number;
+  style?: number;
+}
+
+function sanitizeXmlText(input: string): string {
+  return input.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '');
+}
+
+function escapeXml(input: string): string {
+  return sanitizeXmlText(input)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function colIndexToLetter(index1Based: number): string {
+  let n = index1Based;
+  let out = '';
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+class SharedStringsBuilder {
+  private readonly indexByText = new Map<string, number>();
+  private readonly items: string[] = [];
+  private totalRefs = 0;
+
+  public add(raw: string): number {
+    const text = sanitizeXmlText(raw);
+    this.totalRefs += 1;
+    const existing = this.indexByText.get(text);
+    if (existing !== undefined) return existing;
+    const idx = this.items.length;
+    this.items.push(text);
+    this.indexByText.set(text, idx);
+    return idx;
+  }
+
+  public toXml(): string {
+    const body = this.items
+      .map((text) => {
+        const escaped = escapeXml(text);
+        const needsPreserve = /^\s|\s$|\n/.test(text);
+        return needsPreserve
+          ? `  <si><t xml:space="preserve">${escaped}</t></si>`
+          : `  <si><t>${escaped}</t></si>`;
+      })
+      .join('\n');
+    return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="${this.totalRefs}" uniqueCount="${this.items.length}">
+${body}
+</sst>`;
+  }
+}
+
+function buildStylesXml(): string {
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="4">
+    <font><sz val="10"/><color rgb="FF1A2330"/><name val="Microsoft YaHei"/></font>
+    <font><b/><sz val="10"/><color rgb="FF1A2330"/><name val="Microsoft YaHei"/></font>
+    <font><b/><sz val="10"/><color rgb="FFFFFFFF"/><name val="Microsoft YaHei"/></font>
+    <font><b/><sz val="11"/><color rgb="FF1A66C9"/><name val="Microsoft YaHei"/></font>
+  </fonts>
+  <fills count="5">
+    <fill><patternFill patternType="none"/></fill>
+    <fill><patternFill patternType="gray125"/></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFEAF1FB"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FF1A66C9"/><bgColor indexed="64"/></patternFill></fill>
+    <fill><patternFill patternType="solid"><fgColor rgb="FFF5F7FA"/><bgColor indexed="64"/></patternFill></fill>
+  </fills>
+  <borders count="2">
+    <border><left/><right/><top/><bottom/><diagonal/></border>
+    <border>
+      <left style="thin"><color rgb="FFDDE3EA"/></left>
+      <right style="thin"><color rgb="FFDDE3EA"/></right>
+      <top style="thin"><color rgb="FFDDE3EA"/></top>
+      <bottom style="thin"><color rgb="FFDDE3EA"/></bottom>
+      <diagonal/>
+    </border>
+  </borders>
+  <cellStyleXfs count="1">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0"/>
+  </cellStyleXfs>
+  <cellXfs count="9">
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+    <xf numFmtId="0" fontId="1" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="2" fillId="3" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="49" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center"/></xf>
+    <xf numFmtId="49" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="3" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyFont="1" applyBorder="1" applyAlignment="1"><alignment horizontal="left" vertical="center" wrapText="1"/></xf>
+    <xf numFmtId="49" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>
+  </cellXfs>
+  <cellStyles count="1">
+    <cellStyle name="Normal" xfId="0" builtinId="0"/>
+  </cellStyles>
+</styleSheet>`;
+}
+
+function buildWorksheetXml(
+  rows: TemplateRowSpec[],
+  cols: TemplateColSpec[],
+  sst: SharedStringsBuilder,
+  opts: { tabSelected?: boolean; freezeTopRow?: boolean; merges?: string[] } = {},
+): string {
+  const maxCol = Math.max(1, cols.length, ...rows.map((r) => r.cells.length));
+  const maxRow = Math.max(1, rows.length);
+  const dimensionRef = `A1:${colIndexToLetter(maxCol)}${maxRow}`;
+
+  const sheetViewAttrs = opts.tabSelected ? ' tabSelected="1" workbookViewId="0"' : ' workbookViewId="0"';
+  const sheetViewBody = opts.freezeTopRow
+    ? `<sheetView${sheetViewAttrs}><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A2" sqref="A2"/></sheetView>`
+    : `<sheetView${sheetViewAttrs}/>`;
+
+  const colsXml =
+    cols.length > 0
+      ? `  <cols>\n${cols
+          .map((c, idx) => {
+            const colNum = idx + 1;
+            const styleAttr = c.style !== undefined ? ` style="${c.style}"` : '';
+            return `    <col min="${colNum}" max="${colNum}" width="${c.width}"${styleAttr} customWidth="1"/>`;
+          })
+          .join('\n')}\n  </cols>\n`
+      : '';
+
+  const rowsXml = rows
+    .map((row, rowIdx) => {
+      const r = rowIdx + 1;
+      const heightAttr = row.height ? ` ht="${row.height}" customHeight="1"` : '';
+      const cellsXml = row.cells
+        .map((cell, colIdx) => {
+          if (cell === null) return '';
+          const ref = `${colIndexToLetter(colIdx + 1)}${r}`;
+          const styleAttr = cell.style !== undefined ? ` s="${cell.style}"` : '';
+          if (typeof cell.value === 'number' && Number.isFinite(cell.value)) {
+            return `<c r="${ref}"${styleAttr}><v>${cell.value}</v></c>`;
+          }
+          const strVal = String(cell.value);
+          if (strVal === '') {
+            return cell.style !== undefined ? `<c r="${ref}"${styleAttr}/>` : '';
+          }
+          const sstIdx = sst.add(strVal);
+          return `<c r="${ref}" t="s"${styleAttr}><v>${sstIdx}</v></c>`;
+        })
+        .filter(Boolean)
+        .join('');
+      return `    <row r="${r}"${heightAttr}>${cellsXml}</row>`;
+    })
+    .join('\n');
+
+  const mergesXml =
+    opts.merges && opts.merges.length > 0
+      ? `  <mergeCells count="${opts.merges.length}">\n${opts.merges
+          .map((ref) => `    <mergeCell ref="${ref}"/>`)
+          .join('\n')}\n  </mergeCells>\n`
+      : '';
+
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <dimension ref="${dimensionRef}"/>
+  <sheetViews>
+    ${sheetViewBody}
+  </sheetViews>
+  <sheetFormatPr defaultRowHeight="22"/>
+${colsXml}  <sheetData>
+${rowsXml}
+  </sheetData>
+${mergesXml}  <pageMargins left="0.7" right="0.7" top="0.75" bottom="0.75" header="0.3" footer="0.3"/>
+</worksheet>`;
+}
+
+async function buildImportTemplateXlsx(
+  userCats: CategoryLookupRow[],
+  options: { empty: boolean },
+): Promise<Buffer> {
+  const sst = new SharedStringsBuilder();
+  const today = new Date().toISOString().slice(0, 10);
+
+  // Resolve user's actual power category name so the example row always matches cleanly without warnings
+  const powerCatName =
+    userCats.find((c) => c.seed_key === 'cat-power' || c.id === 'cat-power')?.name ?? '';
+
+  // Sheet 1: 元器件库
+  const mainCols: TemplateColSpec[] = [
+    { width: 8 }, // A: 序号
+    { width: 18 }, // B: 元件*
+    { width: 32, style: STYLE_COL_TEXT }, // C: 型号/规格*
+    { width: 20 }, // D: 厂商
+    { width: 14, style: STYLE_COL_TEXT }, // E: 封装
+    { width: 14, style: STYLE_COL_TEXT }, // F: 丝印
+    { width: 28 }, // G: 分类（留空自动识别）
+    { width: 16 }, // H: 数量
+    { width: 16 }, // I: 库位
+    { width: 42 }, // J: 备注
+    { width: 14, style: STYLE_COL_TEXT }, // K: 记录日期
+    { width: 22 }, // L: 照片（点击看大图）
+  ];
+
+  const mainRows: TemplateRowSpec[] = [
+    {
+      height: 30,
+      cells: [
+        { value: '序号', style: STYLE_HEADER_OPT },
+        { value: '元件*', style: STYLE_HEADER_REQ },
+        { value: '型号/规格*', style: STYLE_HEADER_REQ },
+        { value: '厂商', style: STYLE_HEADER_OPT },
+        { value: '封装', style: STYLE_HEADER_OPT },
+        { value: '丝印', style: STYLE_HEADER_OPT },
+        { value: '分类（留空自动识别）', style: STYLE_HEADER_OPT },
+        { value: '数量', style: STYLE_HEADER_OPT },
+        { value: '库位', style: STYLE_HEADER_OPT },
+        { value: '备注', style: STYLE_HEADER_OPT },
+        { value: '记录日期', style: STYLE_HEADER_OPT },
+        { value: '照片（点击看大图）', style: STYLE_HEADER_OPT },
+      ],
+    },
+  ];
+
+  if (!options.empty) {
+    const sampleRows: Array<Array<string | number>> = [
+      [
+        1,
+        'DC-DC降压芯片',
+        'LMR14030SDDAR',
+        'Texas Instruments',
+        'SOIC-8',
+        '14030',
+        powerCatName,
+        10,
+        'A-01',
+        '【示例】导入前请删除或替换；可手动指定厂商与分类',
+        today,
+        '',
+      ],
+      [
+        2,
+        'P沟道MOSFET',
+        'AO3401',
+        'AOS',
+        'SOT-23',
+        'A19T',
+        '',
+        9,
+        '元件盒-B2',
+        '【示例】型号按丝印推定，待确认',
+        today,
+        '',
+      ],
+      [
+        3,
+        '贴片电容',
+        '100nF X7R 50V ±10%',
+        '',
+        '0603',
+        '',
+        '',
+        100,
+        '电容包',
+        '【示例】分类留空时自动归类；封装列已设为文本格式',
+        today,
+        '',
+      ],
+      [
+        4,
+        '单排母',
+        '50Pin 1.27mm间距 镀金',
+        '',
+        '直插',
+        '',
+        '',
+        '5条',
+        '抽屉-C1',
+        '【示例】数量支持带单位写法，如 5条 / 10套 / 2包',
+        today,
+        '',
+      ],
+      [
+        5,
+        '贴片电阻',
+        '0603贴片电阻（全阻值）',
+        '',
+        '0603',
+        '',
+        '',
+        '齐全',
+        '电阻本',
+        '【示例】数量支持定性写法，如 齐全 / 每色10，共40',
+        today,
+        '',
+      ],
+      [
+        6,
+        '压缩弹簧',
+        '304不锈钢 线径0.3×外径5×长5mm',
+        '',
+        '-',
+        '',
+        '',
+        20,
+        '结构件箱',
+        '【示例】机械件自动归类并标记无需数据手册',
+        today,
+        '',
+      ],
+    ];
+
+    for (const r of sampleRows) {
+      mainRows.push({
+        height: 32,
+        cells: [
+          { value: r[0], style: STYLE_BODY_NUM_CENTER },
+          { value: r[1], style: STYLE_BODY_TEXT_LEFT },
+          { value: r[2], style: STYLE_BODY_TEXT_LEFT },
+          { value: r[3], style: STYLE_BODY_TEXT_LEFT },
+          { value: r[4], style: STYLE_BODY_TEXT_CENTER },
+          { value: r[5], style: STYLE_BODY_TEXT_CENTER },
+          { value: r[6], style: STYLE_BODY_TEXT_LEFT },
+          { value: r[7], style: typeof r[7] === 'number' ? STYLE_BODY_NUM_CENTER : STYLE_BODY_TEXT_CENTER },
+          { value: r[8], style: STYLE_BODY_TEXT_LEFT },
+          { value: r[9], style: STYLE_BODY_TEXT_LEFT },
+          { value: r[10], style: STYLE_BODY_TEXT_CENTER },
+          { value: r[11], style: STYLE_BODY_TEXT_CENTER },
+        ],
+      });
+    }
+  }
+
+  // Sheet 2: 照片大图
+  const photoCols: TemplateColSpec[] = [{ width: 92 }];
+  const photoRows: TemplateRowSpec[] = [
+    {
+      height: 28,
+      cells: [{ value: '照片大图（选填：批量导入实物/标签/订单图片时使用）', style: STYLE_GUIDE_SECTION }],
+    },
+    {
+      height: 60,
+      cells: [
+        {
+          value:
+            '使用步骤：1) 在本表 A 列写照片标签（如第 3 行的「照片 01」）；2) 将图片粘贴在标签下方 1~4 行内；3) 在「元器件库」表的「照片（点击看大图）」列插入指向该 A 列单元格的工作表超链接（如 \'照片大图\'!A3）。多个元件可指向同一张照片，系统将自动去重入库。无需导入图片时可忽略本表。',
+          style: STYLE_GUIDE_TEXT,
+        },
+      ],
+    },
+    {
+      height: 24,
+      cells: [{ value: '照片 01', style: STYLE_BODY_TEXT_LEFT }],
+    },
+  ];
+
+  // Sheet 3: 填写说明
+  const guideCols: TemplateColSpec[] = [
+    { width: 22 },
+    { width: 14 },
+    { width: 56 },
+    { width: 34 },
+  ];
+  const guideMerges: string[] = ['A1:D1', 'A16:D16', 'A17:D17', 'A18:D18', 'A19:D19', 'A20:D20', 'A21:D21'];
+  const guideRows: TemplateRowSpec[] = [
+    {
+      height: 28,
+      cells: [
+        { value: 'PartVault 元器件 Excel 导入模板使用说明', style: STYLE_GUIDE_SECTION },
+        { value: '', style: STYLE_GUIDE_SECTION },
+        { value: '', style: STYLE_GUIDE_SECTION },
+        { value: '', style: STYLE_GUIDE_SECTION },
+      ],
+    },
+    {
+      height: 24,
+      cells: [
+        { value: '列名', style: STYLE_HEADER_OPT },
+        { value: '是否必填', style: STYLE_HEADER_OPT },
+        { value: '字段说明与解析规则', style: STYLE_HEADER_OPT },
+        { value: '填写示例', style: STYLE_HEADER_OPT },
+      ],
+    },
+    ...[
+      ['序号', '选填', '仅用于预览展示行号，不入库。', '1、2、3'],
+      ['元件*', '必填', '元件品类或名称；与「型号/规格」至少填一项，两项都为空的行会被自动跳过。', 'DC-DC降压芯片、贴片电容、单排母'],
+      ['型号/规格*', '必填', '完整器件型号或规格参数；也兼容在其中写「丝印 xxx」自动提取丝印。', 'LMR14030SDDAR、100nF X7R 50V ±10%'],
+      ['厂商', '选填', '品牌或原厂名称；留空时系统会尝试按常见型号前缀自动推断。', 'Texas Instruments、STMicroelectronics、WCH'],
+      ['封装', '选填', '器件封装；机械件可留空或填「-」。本列已设为文本格式以保留 0603 前导零。', 'SOIC-8、SOT-23、0603、直插、-'],
+      ['丝印', '选填', '芯片表面丝印 Marking；留空时也会自动从「型号/规格」或「备注」中的「丝印 xxx」提取。', '14030、A19T'],
+      ['分类（留空自动识别）', '选填', '填写下方「当前账号可用分类名称」中的名称；留空时按元件名称与型号自动归类。', powerCatName || '电源管理 (LDO / DC-DC / 充电)'],
+      ['数量', '选填（默认 0）', '支持纯数字、数字+单位（个/条/套/包/盒/盘/卷/颗/支/根/米/片/组/只/粒/袋/块/板/节）、含「共N」表达式或定性文本。', '10、5条、每色10，共40、齐全'],
+      ['库位', '选填', '物理存放位置（货架、抽屉、元件盒、电容包等）。兼容旧表合并的「位置/备注」列。', 'A-01、元件盒-B2、电容包'],
+      ['备注', '选填', '补充说明；若包含「待确认 / 推定 / 未标注」会自动打上「待核实」标记；含「订单/标签」会影响图片类型。', '型号按丝印推定，待确认'],
+      ['记录日期', '选填（默认当天）', '入库日期，支持 YYYY-MM-DD、YYYY/MM/DD 或 Excel 原生日期格式。', today],
+      ['照片（点击看大图）', '选填', '插入指向「照片大图」表 A 列标签单元格的工作表超链接（如 \'照片大图\'!A3），自动提取标签下方内嵌图。', '查看大图（超链接到 \'照片大图\'!A3）'],
+    ].map(([colName, req, desc, ex]) => ({
+      height: 38,
+      cells: [
+        { value: colName, style: STYLE_BODY_TEXT_LEFT },
+        { value: req, style: STYLE_BODY_TEXT_CENTER },
+        { value: desc, style: STYLE_GUIDE_TEXT },
+        { value: ex, style: STYLE_BODY_TEXT_LEFT },
+      ],
+    })),
+    { height: 14, cells: [{ value: '', style: STYLE_PLAIN }] },
+    {
+      height: 26,
+      cells: [
+        { value: '导入注意事项', style: STYLE_GUIDE_SECTION },
+        { value: '', style: STYLE_GUIDE_SECTION },
+        { value: '', style: STYLE_GUIDE_SECTION },
+        { value: '', style: STYLE_GUIDE_SECTION },
+      ],
+    },
+    ...[
+      '1. 请保持第一行表头名称清晰（不要删掉表头行），并建议删除或替换「元器件库」中的【示例】行后再上传导入。',
+      '2. 系统会按「元件名称 + 型号/规格 + 封装」检测库中是否已有重复元件，导入前可勾选跳过重复项，防止误重复入库。',
+      '3. 上传后会先进入预览模式，可检查解析行数、自动分类、数量、丝印与照片匹配结果，确认无误后再点击「确认迁移导入」。',
+      '4. 若你已有旧版 8 列双表文件（含「位置/备注」合并列），无需改动列结构，系统同样完全兼容。',
+      '5. 请勿将包含元件数据的工作表改名为「填写说明」；主数据表建议保留名称「元器件库」，照片表保留名称「照片大图」。',
+    ].map((tip) => ({
+      height: 24,
+      cells: [
+        { value: tip, style: STYLE_GUIDE_TEXT },
+        { value: '', style: STYLE_GUIDE_TEXT },
+        { value: '', style: STYLE_GUIDE_TEXT },
+        { value: '', style: STYLE_GUIDE_TEXT },
+      ],
+    })),
+  ];
+
+  // Append live category list for this user account
+  const catNameById = new Map(userCats.map((c) => [c.id, c.name]));
+  const catSectionRow = guideRows.length + 2; // 1-based row after blank spacer
+  guideRows.push({ height: 14, cells: [{ value: '', style: STYLE_PLAIN }] });
+  guideMerges.push(`A${catSectionRow}:D${catSectionRow}`);
+  guideRows.push({
+    height: 26,
+    cells: [
+      { value: '当前账号可用分类名称一览（可直接复制到「分类」列）', style: STYLE_GUIDE_SECTION },
+      { value: '', style: STYLE_GUIDE_SECTION },
+      { value: '', style: STYLE_GUIDE_SECTION },
+      { value: '', style: STYLE_GUIDE_SECTION },
+    ],
+  });
+  guideRows.push({
+    height: 24,
+    cells: [
+      { value: '分类名称', style: STYLE_HEADER_OPT },
+      { value: '层级', style: STYLE_HEADER_OPT },
+      { value: '所属一级分类', style: STYLE_HEADER_OPT },
+      { value: '默认需要数据手册', style: STYLE_HEADER_OPT },
+    ],
+  });
+
+  if (userCats.length === 0) {
+    const emptyCatRow = guideRows.length + 1;
+    guideMerges.push(`A${emptyCatRow}:D${emptyCatRow}`);
+    guideRows.push({
+      height: 22,
+      cells: [
+        { value: '（当前账号暂无预设分类，导入时可留空分类列）', style: STYLE_GUIDE_TEXT },
+        { value: '', style: STYLE_GUIDE_TEXT },
+        { value: '', style: STYLE_GUIDE_TEXT },
+        { value: '', style: STYLE_GUIDE_TEXT },
+      ],
+    });
+  } else {
+    for (const c of userCats) {
+      const parentName = c.parent_id ? (catNameById.get(c.parent_id) ?? '') : '—';
+      guideRows.push({
+        height: 22,
+        cells: [
+          { value: c.name, style: STYLE_BODY_TEXT_LEFT },
+          { value: c.parent_id ? '二级分类' : '一级主分类', style: STYLE_BODY_TEXT_CENTER },
+          { value: parentName, style: STYLE_BODY_TEXT_LEFT },
+          { value: c.default_needs_datasheet ? '需要' : '免手册', style: STYLE_BODY_TEXT_CENTER },
+        ],
+      });
+    }
+  }
+
+  const sheet1Xml = buildWorksheetXml(mainRows, mainCols, sst, { tabSelected: true, freezeTopRow: true });
+  const sheet2Xml = buildWorksheetXml(photoRows, photoCols, sst, { freezeTopRow: false });
+  const sheet3Xml = buildWorksheetXml(guideRows, guideCols, sst, { freezeTopRow: false, merges: guideMerges });
+
+  const zip = new JSZip();
+  const fileOpts = { createFolders: false };
+  zip.file(
+    '[Content_Types].xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+  <Default Extension="xml" ContentType="application/xml"/>
+  <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+  <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/worksheets/sheet3.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
+</Types>`,
+    fileOpts,
+  );
+  zip.file(
+    '_rels/.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+</Relationships>`,
+    fileOpts,
+  );
+  zip.file(
+    'xl/workbook.xml',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <bookViews>
+    <workbookView xWindow="0" yWindow="0" windowWidth="24000" windowHeight="14000"/>
+  </bookViews>
+  <sheets>
+    <sheet name="元器件库" sheetId="1" r:id="rId1"/>
+    <sheet name="照片大图" sheetId="2" r:id="rId2"/>
+    <sheet name="填写说明" sheetId="3" r:id="rId3"/>
+  </sheets>
+</workbook>`,
+    fileOpts,
+  );
+  zip.file(
+    'xl/_rels/workbook.xml.rels',
+    `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet3.xml"/>
+  <Relationship Id="rId4" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId5" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
+</Relationships>`,
+    fileOpts,
+  );
+  zip.file('xl/styles.xml', buildStylesXml(), fileOpts);
+  zip.file('xl/sharedStrings.xml', sst.toXml(), fileOpts);
+  zip.file('xl/worksheets/sheet1.xml', sheet1Xml, fileOpts);
+  zip.file('xl/worksheets/sheet2.xml', sheet2Xml, fileOpts);
+  zip.file('xl/worksheets/sheet3.xml', sheet3Xml, fileOpts);
+
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }

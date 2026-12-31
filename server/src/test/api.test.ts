@@ -1980,3 +1980,367 @@ test('Review-Fix Regressions: multi-account rate-limit isolation/anti-bypass and
     }
   }
 });
+
+test('Excel Import Template Download: auth guards, OOXML structure, per-account categories, round-trip preview/commit, and extended column mapping', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'partvault-excel-tpl-'));
+  const instance = createApp({ dataDir: tmpDir, cookieSecure: 'false' });
+  const server = instance.app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve, reject) => {
+    server.once('listening', () => resolve());
+    server.once('error', reject);
+  });
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  async function req(
+    pathname: string,
+    opts: { method?: string; body?: unknown; headers?: Record<string, string>; cookie?: string } = {},
+  ) {
+    const headers: Record<string, string> = { ...(opts.headers ?? {}) };
+    if (opts.cookie) headers.cookie = opts.cookie;
+    let body: BodyInit | undefined;
+    if (opts.body instanceof FormData) {
+      body = opts.body;
+    } else if (opts.body !== undefined) {
+      headers['content-type'] = 'application/json';
+      body = JSON.stringify(opts.body);
+    }
+    const res = await fetch(`${baseUrl}${pathname}`, { method: opts.method ?? 'GET', headers, body });
+    const ct = res.headers.get('content-type') || '';
+    const data = ct.includes('application/json') ? await res.json() : await res.arrayBuffer();
+    return { status: res.status, headers: res.headers, data };
+  }
+
+  try {
+    // 1. Setup admin & create a second isolated user + agent token
+    const setupRes = await req('/api/v1/auth/setup', { method: 'POST', body: { password: 'admin-password-123' } });
+    assert.equal(setupRes.status, 200);
+    const adminCookie = setupRes.headers.get('set-cookie')!.split(';')[0];
+
+    const tokRes = await req('/api/v1/auth/tokens', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: { name: 'Bot', permission: 'read_write' },
+    });
+    assert.equal(tokRes.status, 201);
+    const agentToken = (tokRes.data as { plainToken: string }).plainToken;
+
+    const bobCreate = await req('/api/v1/users', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: { username: 'bob', displayName: 'Bob', password: 'bob-password-123', role: 'user' },
+    });
+    assert.equal(bobCreate.status, 201);
+    const bobLogin = await req('/api/v1/auth/login', {
+      method: 'POST',
+      body: { username: 'bob', password: 'bob-password-123' },
+    });
+    assert.equal(bobLogin.status, 200);
+    const bobCookie = bobLogin.headers.get('set-cookie')!.split(';')[0];
+
+    // Add an admin-only custom category (no datasheet required) & a Bob-only custom category
+    const adminCatRes = await req('/api/v1/categories', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: { name: '定制铝合金结构件', defaultNeedsDatasheet: false },
+    });
+    assert.equal(adminCatRes.status, 201);
+    const adminCustomCatId = (adminCatRes.data as { id: string }).id;
+
+    const bobCatRes = await req('/api/v1/categories', {
+      method: 'POST',
+      cookie: bobCookie,
+      body: { name: 'Bob私密分类', defaultNeedsDatasheet: true },
+    });
+    assert.equal(bobCatRes.status, 201);
+
+    // 2. Auth guards: unauthenticated -> 401, agent token -> 403
+    assert.equal((await req('/api/v1/settings/excel-import/template')).status, 401);
+    assert.equal(
+      (await req('/api/v1/settings/excel-import/template', { headers: { Authorization: `Bearer ${agentToken}` } })).status,
+      403,
+    );
+
+    // 3. Download standard template (with examples) as admin & inspect OOXML package
+    const tplRes = await req('/api/v1/settings/excel-import/template', { cookie: adminCookie });
+    assert.equal(tplRes.status, 200);
+    assert.equal(
+      tplRes.headers.get('content-type'),
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    );
+    assert.ok(tplRes.headers.get('content-disposition')?.includes('attachment;'));
+    const tplBuf = Buffer.from(tplRes.data as ArrayBuffer);
+    assert.ok(tplBuf.length > 1000);
+
+    const tplZip = await JSZip.loadAsync(tplBuf);
+    for (const requiredEntry of [
+      '[Content_Types].xml',
+      '_rels/.rels',
+      'xl/workbook.xml',
+      'xl/_rels/workbook.xml.rels',
+      'xl/styles.xml',
+      'xl/sharedStrings.xml',
+      'xl/worksheets/sheet1.xml',
+      'xl/worksheets/sheet2.xml',
+      'xl/worksheets/sheet3.xml',
+    ]) {
+      assert.ok(tplZip.file(requiredEntry), `Expected OOXML entry: ${requiredEntry}`);
+    }
+    const sstText = await tplZip.file('xl/sharedStrings.xml')!.async('string');
+    assert.ok(sstText.includes('定制铝合金结构件'), 'Admin template should list admin custom category');
+    assert.ok(!sstText.includes('Bob私密分类'), 'Admin template must not leak Bob private category');
+
+    // 4. Round-trip standard template directly into preview & commit
+    const previewFd = new FormData();
+    previewFd.append('file', new Blob([new Uint8Array(tplBuf)]), 'template.xlsx');
+    const previewRes = await req('/api/v1/settings/excel-import/preview', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: previewFd,
+    });
+    assert.equal(previewRes.status, 200);
+    const preview = previewRes.data as {
+      sheetName: string;
+      photoSheetName: string | null;
+      totalRows: number;
+      warnings: string[];
+      rows: Array<{
+        name: string;
+        partNumber: string;
+        manufacturer: string;
+        packageType: string;
+        marking: string;
+        categoryName: string;
+        quantity: number | null;
+        quantityUnit: string;
+        stockNote: string;
+        location: string;
+        remark: string;
+        needsDatasheet: boolean;
+        needsVerification: boolean;
+      }>;
+    };
+    assert.equal(preview.sheetName, '元器件库');
+    assert.equal(preview.photoSheetName, '照片大图');
+    assert.equal(preview.totalRows, 6);
+    assert.deepEqual(preview.warnings, []);
+
+    const lmr = preview.rows.find((r) => r.partNumber === 'LMR14030SDDAR')!;
+    assert.equal(lmr.manufacturer, 'Texas Instruments');
+    assert.equal(lmr.marking, '14030');
+    assert.equal(lmr.location, 'A-01');
+    assert.equal(lmr.quantity, 10);
+    assert.equal(lmr.needsDatasheet, true);
+
+    const mos = preview.rows.find((r) => r.partNumber === 'AO3401')!;
+    assert.equal(mos.manufacturer, 'AOS');
+    assert.equal(mos.marking, 'A19T');
+    assert.equal(mos.location, '元件盒-B2');
+    assert.equal(mos.needsVerification, true);
+
+    const cap = preview.rows.find((r) => r.name === '贴片电容')!;
+    assert.equal(cap.packageType, '0603');
+    assert.equal(cap.location, '电容包');
+    assert.equal(cap.needsDatasheet, false);
+
+    const header = preview.rows.find((r) => r.name === '单排母')!;
+    assert.equal(header.quantity, 5);
+    assert.equal(header.quantityUnit, '条');
+
+    const resKit = preview.rows.find((r) => r.name === '贴片电阻')!;
+    assert.equal(resKit.quantity, null);
+    assert.equal(resKit.stockNote, '齐全');
+
+    const spring = preview.rows.find((r) => r.name === '压缩弹簧')!;
+    assert.equal(spring.packageType, '');
+    assert.equal(spring.needsDatasheet, false);
+
+    const commitFd = new FormData();
+    commitFd.append('file', new Blob([new Uint8Array(tplBuf)]), 'template.xlsx');
+    commitFd.append('skipDuplicates', 'true');
+    const commitRes = await req('/api/v1/settings/excel-import/commit', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: commitFd,
+    });
+    assert.equal(commitRes.status, 200);
+    assert.equal((commitRes.data as { imported: number }).imported, 6);
+
+    const listRes = await req('/api/v1/components?q=LMR14030SDDAR', { cookie: adminCookie });
+    assert.equal(listRes.status, 200);
+    const savedLmr = (listRes.data as { items: Array<{ manufacturer: string; location: string; marking: string }> }).items[0];
+    assert.equal(savedLmr.manufacturer, 'Texas Instruments');
+    assert.equal(savedLmr.location, 'A-01');
+    assert.equal(savedLmr.marking, '14030');
+
+    // 5. Download blank template (?empty=1) & verify 0 rows, 0 warnings on round-trip
+    const blankRes = await req('/api/v1/settings/excel-import/template?empty=1', { cookie: adminCookie });
+    assert.equal(blankRes.status, 200);
+    const blankBuf = Buffer.from(blankRes.data as ArrayBuffer);
+    const blankFd = new FormData();
+    blankFd.append('file', new Blob([new Uint8Array(blankBuf)]), 'blank.xlsx');
+    const blankPreviewRes = await req('/api/v1/settings/excel-import/preview', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: blankFd,
+    });
+    assert.equal(blankPreviewRes.status, 200);
+    assert.equal((blankPreviewRes.data as { totalRows: number }).totalRows, 0);
+    assert.deepEqual((blankPreviewRes.data as { warnings: string[] }).warnings, []);
+
+    // 6. Reordered minimal columns + custom category lookup + non-ASCII date + unknown category warning (no default-col collision)
+    const customZip = new JSZip();
+    customZip.file(
+      '[Content_Types].xml',
+      `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>`,
+    );
+    customZip.file(
+      'xl/workbook.xml',
+      `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="库存清单" sheetId="1" r:id="rId1"/></sheets></workbook>`,
+    );
+    customZip.file(
+      'xl/_rels/workbook.xml.rels',
+      `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>`,
+    );
+    customZip.file(
+      'xl/worksheets/sheet1.xml',
+      `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row r="1">
+          <c r="A1" t="inlineStr"><is><t>元件名称</t></is></c>
+          <c r="B1" t="inlineStr"><is><t>型号</t></is></c>
+          <c r="C1" t="inlineStr"><is><t>厂商</t></is></c>
+          <c r="D1" t="inlineStr"><is><t>分类</t></is></c>
+          <c r="E1" t="inlineStr"><is><t>数量</t></is></c>
+          <c r="F1" t="inlineStr"><is><t>库位</t></is></c>
+          <c r="G1" t="inlineStr"><is><t>记录日期</t></is></c>
+        </row>
+        <row r="2">
+          <c r="A2" t="inlineStr"><is><t>CNC支架</t></is></c>
+          <c r="B2" t="inlineStr"><is><t>AL6061-BRK-01</t></is></c>
+          <c r="C2" t="inlineStr"><is><t>自加工</t></is></c>
+          <c r="D2" t="inlineStr"><is><t>定制铝合金结构件</t></is></c>
+          <c r="E2"><v>4</v></c>
+          <c r="F2" t="inlineStr"><is><t>架-09</t></is></c>
+          <c r="G2" t="inlineStr"><is><t>2026/1/5</t></is></c>
+        </row>
+        <row r="3">
+          <c r="A3" t="inlineStr"><is><t>降压模块</t></is></c>
+          <c r="B3" t="inlineStr"><is><t>MP1584EN</t></is></c>
+          <c r="C3" t="inlineStr"><is><t>MPS</t></is></c>
+          <c r="D3" t="inlineStr"><is><t>不存在的分类名</t></is></c>
+          <c r="E3"><v>8</v></c>
+          <c r="F3" t="inlineStr"><is><t>抽屉-2</t></is></c>
+          <c r="G3" t="inlineStr"><is><t>2026-02-09</t></is></c>
+        </row>
+      </sheetData></worksheet>`,
+    );
+    const customBuf = await customZip.generateAsync({ type: 'nodebuffer' });
+    const customFd = new FormData();
+    customFd.append('file', new Blob([new Uint8Array(customBuf)]), 'custom.xlsx');
+    const customPrev = await req('/api/v1/settings/excel-import/preview', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: customFd,
+    });
+    assert.equal(customPrev.status, 200);
+    const cp = customPrev.data as {
+      totalRows: number;
+      warnings: string[];
+      rows: Array<{
+        serial: string;
+        name: string;
+        partNumber: string;
+        manufacturer: string;
+        packageType: string;
+        categoryName: string;
+        location: string;
+        recordedAt: string;
+        needsDatasheet: boolean;
+      }>;
+    };
+    assert.equal(cp.totalRows, 2);
+    assert.equal(cp.warnings.length, 1);
+    assert.ok(cp.warnings[0].includes('不存在的分类名'));
+
+    const cnc = cp.rows[0];
+    assert.equal(cnc.serial, ''); // A is occupied by 元件名称, must NOT collide with serial default!
+    assert.equal(cnc.packageType, ''); // D is occupied by 分类, must NOT collide with pkg default!
+    assert.equal(cnc.manufacturer, '自加工');
+    assert.equal(cnc.categoryName, '定制铝合金结构件');
+    assert.equal(cnc.location, '架-09');
+    assert.equal(cnc.recordedAt, '2026-01-05');
+    assert.equal(cnc.needsDatasheet, false);
+
+    // Commit custom sheet and confirm categoryId persisted cleanly
+    const customCommitFd = new FormData();
+    customCommitFd.append('file', new Blob([new Uint8Array(customBuf)]), 'custom.xlsx');
+    const customCommitRes = await req('/api/v1/settings/excel-import/commit', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: customCommitFd,
+    });
+    assert.equal(customCommitRes.status, 200);
+    const cncList = await req('/api/v1/components?q=AL6061-BRK-01', { cookie: adminCookie });
+    assert.equal((cncList.data as { items: Array<{ categoryId: string; needsDatasheet: boolean }> }).items[0].categoryId, adminCustomCatId);
+    assert.equal((cncList.data as { items: Array<{ needsDatasheet: boolean }> }).items[0].needsDatasheet, false);
+
+    // 7. Edge-case regressions: guide tab first, banner row 1 + header row 2, omitted r attributes, 1-char category typo, decimal/unit/huge quantity
+    const edgeZip = new JSZip();
+    edgeZip.file(
+      '[Content_Types].xml',
+      `<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/></Types>`,
+    );
+    edgeZip.file(
+      'xl/workbook.xml',
+      `<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="填写说明" sheetId="1" r:id="rId1"/><sheet name="Sheet1" sheetId="2" r:id="rId2"/></sheets></workbook>`,
+    );
+    edgeZip.file(
+      'xl/_rels/workbook.xml.rels',
+      `<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>`,
+    );
+    edgeZip.file(
+      'xl/worksheets/sheet1.xml',
+      `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>这是说明页</t></is></c></row></sheetData></worksheet>`,
+    );
+    edgeZip.file(
+      'xl/worksheets/sheet2.xml',
+      `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>
+        <row><c t="inlineStr"><is><t>2026 实验室备料总表</t></is></c></row>
+        <row><c t="inlineStr"><is><t>Name</t></is></c><c t="inlineStr"><is><t>MPN</t></is></c><c t="inlineStr"><is><t>分类</t></is></c><c t="inlineStr"><is><t>数量</t></is></c></row>
+        <row><c t="inlineStr"><is><t>贴片电容</t></is></c><c t="inlineStr"><is><t>4.7uF</t></is></c><c t="inlineStr"><is><t>s</t></is></c><c><v>12.0</v></c></row>
+        <row><c t="inlineStr"><is><t>微动开关</t></is></c><c t="inlineStr"><is><t>TS-1187</t></is></c><c t="inlineStr"><is><t></t></is></c><c t="inlineStr"><is><t>8只</t></is></c></row>
+        <row><c t="inlineStr"><is><t>大数测试件</t></is></c><c t="inlineStr"><is><t>BIG-1</t></is></c><c t="inlineStr"><is><t></t></is></c><c t="inlineStr"><is><t>99999999999999999999</t></is></c></row>
+      </sheetData></worksheet>`,
+    );
+    const edgeBuf = await edgeZip.generateAsync({ type: 'nodebuffer' });
+    const edgeFd = new FormData();
+    edgeFd.append('file', new Blob([new Uint8Array(edgeBuf)]), 'edge.xlsx');
+    const edgePrev = await req('/api/v1/settings/excel-import/preview', {
+      method: 'POST',
+      cookie: adminCookie,
+      body: edgeFd,
+    });
+    assert.equal(edgePrev.status, 200);
+    const ep = edgePrev.data as {
+      sheetName: string;
+      totalRows: number;
+      warnings: string[];
+      rows: Array<{ name: string; categoryName: string; quantity: number | null; quantityUnit: string; stockNote: string }>;
+    };
+    assert.equal(ep.sheetName, 'Sheet1');
+    assert.equal(ep.totalRows, 3);
+    assert.equal(ep.warnings.length, 1);
+    assert.ok(ep.warnings[0].includes('「s」'), '1-char category typo must warn instead of falsely matching MOSFET');
+    assert.equal(ep.rows[0].categoryName, '电容 (贴片 / 电解 / 瓷片)');
+    assert.equal(ep.rows[0].quantity, 12);
+    assert.equal(ep.rows[1].quantity, 8);
+    assert.equal(ep.rows[1].quantityUnit, '只');
+    assert.equal(ep.rows[2].quantity, null);
+    assert.equal(ep.rows[2].stockNote, '99999999999999999999');
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    instance.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
