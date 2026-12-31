@@ -833,28 +833,30 @@ export const DatasheetReader: React.FC<DatasheetReaderProps> = ({
         {/* PDF Canvas Stage */}
         <div
           ref={stageRef}
-          className="flex-1 min-w-0 overflow-auto bg-[var(--bg-subtle)] p-4 flex flex-col items-center"
+          className="flex-1 min-w-0 min-h-0 overflow-auto bg-[var(--bg-subtle)]"
         >
-          {loadingPdf && <div className="py-16 text-xs text-[var(--ink-muted)]">正在加载 PDF 数据手册...</div>}
-          {pdfError && (
-            <div className="my-12 max-w-sm pv-card p-4 text-center">
-              <div className="text-xs text-[var(--danger-ink)] mb-2">{pdfError}</div>
-              <a
-                href={api.datasheetFileUrl(activeDs.id)}
-                target="_blank"
-                rel="noreferrer"
-                className="pv-btn-primary inline-flex items-center gap-1 px-3 py-1.5 text-xs"
-              >
-                <ExternalLink className="w-3.5 h-3.5" /> 在浏览器新标签页查看
-              </a>
-            </div>
-          )}
-          {!loadingPdf && !pdfError && pdfDoc && (
-            <div className="relative shadow-md bg-white rounded-xs overflow-hidden">
-              <canvas ref={canvasRef} className="block" />
-              <canvas ref={highlightCanvasRef} className="absolute inset-0 pointer-events-none" />
-            </div>
-          )}
+          <div className="min-w-full w-fit p-4 flex flex-col items-center">
+            {loadingPdf && <div className="py-16 text-xs text-[var(--ink-muted)]">正在加载 PDF 数据手册...</div>}
+            {pdfError && (
+              <div className="my-12 max-w-sm pv-card p-4 text-center">
+                <div className="text-xs text-[var(--danger-ink)] mb-2">{pdfError}</div>
+                <a
+                  href={api.datasheetFileUrl(activeDs.id)}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="pv-btn-primary inline-flex items-center gap-1 px-3 py-1.5 text-xs"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" /> 在浏览器新标签页查看
+                </a>
+              </div>
+            )}
+            {!loadingPdf && !pdfError && pdfDoc && (
+              <div className="relative shrink-0 shadow-md bg-white rounded-xs">
+                <canvas ref={canvasRef} className="block" />
+                <canvas ref={highlightCanvasRef} className="absolute inset-0 pointer-events-none" />
+              </div>
+            )}
+          </div>
         </div>
 
         {/* Bookmarks & Notes Sidebar */}
