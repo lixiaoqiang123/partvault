@@ -11,7 +11,7 @@ export function createDatasheetsRouter(auth: AuthService, datasheets: DatasheetS
   const router = Router();
 
   router.get('/:id', auth.requireAuth(), (req, res) => {
-    const ds = datasheets.getById(String(req.params.id));
+    const ds = datasheets.getById(req.actor!.userId, String(req.params.id));
     if (!ds) {
       res.status(404).json({ error: '数据手册不存在' });
       return;
@@ -20,7 +20,7 @@ export function createDatasheetsRouter(auth: AuthService, datasheets: DatasheetS
   });
 
   router.get('/:id/file', auth.requireAuth(), (req, res) => {
-    const resolved = datasheets.resolveFile(String(req.params.id));
+    const resolved = datasheets.resolveFile(req.actor!.userId, String(req.params.id));
     if (!resolved) {
       res.status(404).json({ error: '数据手册文件不存在' });
       return;
@@ -32,7 +32,8 @@ export function createDatasheetsRouter(auth: AuthService, datasheets: DatasheetS
       'Content-Disposition',
       `${download ? 'attachment' : 'inline'}; filename="datasheet.pdf"; filename*=UTF-8''${encodedName}`,
     );
-    res.setHeader('Cache-Control', 'private, max-age=86400');
+    res.setHeader('Cache-Control', 'private, no-cache');
+    res.setHeader('Vary', 'Cookie, Authorization');
     res.sendFile(resolved.filePath);
   });
 
@@ -62,7 +63,7 @@ export function createDatasheetsRouter(auth: AuthService, datasheets: DatasheetS
   // ---- Page Bookmarks & Reading Notes ----
 
   router.get('/:id/notes', auth.requireAuth(), (req, res) => {
-    res.json({ items: datasheets.listNotes(String(req.params.id)) });
+    res.json({ items: datasheets.listNotes(req.actor!.userId, String(req.params.id)) });
   });
 
   router.post('/:id/notes', auth.requireAuth({ write: true }), (req, res) => {

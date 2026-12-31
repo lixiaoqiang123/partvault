@@ -16,11 +16,11 @@ export function createSettingsRouter(
   const router = Router();
   const excelUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: config.maxExcelBytes } });
 
-  router.get('/domains', auth.requireAuth(), (_req, res) => {
-    res.json({ items: datasheets.listOfficialDomains() });
+  router.get('/domains', auth.requireAuth(), (req, res) => {
+    res.json({ items: datasheets.listOfficialDomains(req.actor!.userId) });
   });
 
-  router.post('/domains', auth.requireAuth({ adminOnly: true }), (req, res) => {
+  router.post('/domains', auth.requireAuth({ webOnly: true }), (req, res) => {
     const parsed = officialDomainCreateSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || '参数错误' });
@@ -33,7 +33,7 @@ export function createSettingsRouter(
     }
   });
 
-  router.delete('/domains/:id', auth.requireAuth({ adminOnly: true }), (req, res) => {
+  router.delete('/domains/:id', auth.requireAuth({ webOnly: true }), (req, res) => {
     try {
       datasheets.deleteOfficialDomain(String(req.params.id), req.actor!);
       res.json({ ok: true });
@@ -52,20 +52,20 @@ export function createSettingsRouter(
 
   // ---- Built-in Excel (.xlsx) Migration Importer ----
 
-  router.post('/excel-import/preview', auth.requireAuth({ adminOnly: true }), excelUpload.single('file'), async (req, res) => {
+  router.post('/excel-import/preview', auth.requireAuth({ webOnly: true }), excelUpload.single('file'), async (req, res) => {
     if (!req.file) {
       res.status(400).json({ error: '请上传 .xlsx 文件' });
       return;
     }
     try {
-      const preview = await excelImport.preview(req.file.buffer);
+      const preview = await excelImport.preview(req.actor!.userId, req.file.buffer);
       res.json(preview);
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
   });
 
-  router.post('/excel-import/commit', auth.requireAuth({ adminOnly: true }), excelUpload.single('file'), async (req, res) => {
+  router.post('/excel-import/commit', auth.requireAuth({ webOnly: true }), excelUpload.single('file'), async (req, res) => {
     if (!req.file) {
       res.status(400).json({ error: '请上传 .xlsx 文件' });
       return;

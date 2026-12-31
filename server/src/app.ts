@@ -7,7 +7,6 @@ import multer from 'multer';
 import { loadConfig, type AppConfig } from './config.js';
 import { AppDatabase } from './db/connection.js';
 import { initSchema } from './db/schema.js';
-import { seedDefaults } from './db/seed.js';
 import { createAuditRouter } from './routes/audit.js';
 import { createAuthRouter } from './routes/auth.js';
 import { createCategoriesRouter } from './routes/categories.js';
@@ -17,6 +16,7 @@ import { createImagesRouter } from './routes/images.js';
 import { createMcpRouter } from './routes/mcp.js';
 import { createSettingsRouter } from './routes/settings.js';
 import { createTrashRouter } from './routes/trash.js';
+import { createInvitesRouter, createUsersRouter } from './routes/users.js';
 import { AuditService } from './services/audit.js';
 import { AuthService } from './services/auth.js';
 import { CategoryService } from './services/categories.js';
@@ -49,17 +49,32 @@ export function createApp(
 ): AppInstance {
   const config = loadConfig(configOverrides);
   const db = new AppDatabase(config.dbPath);
-  initSchema(db);
-  seedDefaults(db);
-
-  const storage = new FileStorage(config);
-  const auth = new AuthService(db, config);
-  const audit = new AuditService(db, storage);
-  const categories = new CategoryService(db, audit);
-  const images = new ImageService(db, storage, audit, config, options.allowUnsafeFetchForTests);
-  const components = new ComponentService(db, categories, images, storage, audit);
-  const datasheets = new DatasheetService(db, storage, audit, config, options.allowUnsafeFetchForTests);
-  const excelImport = new ExcelImportService(db, components, images, audit);
+  let storage: FileStorage;
+  let auth: AuthService;
+  let audit: AuditService;
+  let categories: CategoryService;
+  let images: ImageService;
+  let components: ComponentService;
+  let datasheets: DatasheetService;
+  let excelImport: ExcelImportService;
+  try {
+    initSchema(db);
+    storage = new FileStorage(config);
+    auth = new AuthService(db, config);
+    audit = new AuditService(db, storage);
+    categories = new CategoryService(db, audit);
+    images = new ImageService(db, storage, audit, config, options.allowUnsafeFetchForTests);
+    components = new ComponentService(db, categories, images, storage, audit);
+    datasheets = new DatasheetService(db, storage, audit, config, options.allowUnsafeFetchForTests);
+    excelImport = new ExcelImportService(db, components, images, audit);
+  } catch (err) {
+    try {
+      db.close();
+    } catch {
+      // Ignore close cleanup error
+    }
+    throw err;
+  }
 
   const app = express();
   app.set('trust proxy', config.trustProxy);
@@ -78,6 +93,8 @@ export function createApp(
   });
 
   app.use('/api/v1/auth', createAuthRouter(auth, audit));
+  app.use('/api/v1/users', createUsersRouter(auth, audit, storage));
+  app.use('/api/v1/invites', createInvitesRouter(auth, audit));
   app.use('/api/v1/categories', createCategoriesRouter(auth, categories));
   app.use('/api/v1/components', createComponentsRouter(auth, components, datasheets, images, config));
   app.use('/api/v1/datasheets', createDatasheetsRouter(auth, datasheets));

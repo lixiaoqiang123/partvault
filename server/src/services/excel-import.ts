@@ -79,8 +79,8 @@ export class ExcelImportService {
     private readonly audit: AuditService,
   ) {}
 
-  public async preview(buffer: Buffer): Promise<ExcelImportPreview> {
-    const parsed = await this.parseWorkbook(buffer);
+  public async preview(userId: string, buffer: Buffer): Promise<ExcelImportPreview> {
+    const parsed = await this.parseWorkbook(userId, buffer);
     const linkedRowsCount = parsed.rows.filter((r) => r.imageFound).length;
     const duplicateCount = parsed.rows.filter((r) => r.duplicateMatchId !== null).length;
 
@@ -101,7 +101,7 @@ export class ExcelImportService {
     options: { skipDuplicates?: boolean },
     actor: AuthActor,
   ): Promise<{ imported: number; skipped: number; imagesAttached: number; warnings: string[] }> {
-    const parsed = await this.parseWorkbook(buffer);
+    const parsed = await this.parseWorkbook(actor.userId, buffer);
     const skipDuplicates = options.skipDuplicates ?? true;
     let imported = 0;
     let skipped = 0;
@@ -170,7 +170,7 @@ export class ExcelImportService {
     return { imported, skipped, imagesAttached, warnings: parsed.warnings };
   }
 
-  private async parseWorkbook(buffer: Buffer): Promise<ParsedWorkbookResult> {
+  private async parseWorkbook(userId: string, buffer: Buffer): Promise<ParsedWorkbookResult> {
     let zip: JSZip;
     try {
       zip = await JSZip.loadAsync(buffer);
@@ -255,15 +255,23 @@ export class ExcelImportService {
     const headerRow = mainRows.get(1);
     const colIndices = detectColumnMapping(headerRow);
 
-    // Build category lookup
-    const existingCats = this.db.all<{ id: string; name: string; default_needs_datasheet: number }>(
-      'SELECT id, name, default_needs_datasheet FROM categories',
+    // Build per-user category lookup (supports both legacy id and seed_key for new accounts)
+    const existingCats = this.db.all<{ id: string; seed_key: string | null; name: string; default_needs_datasheet: number }>(
+      'SELECT id, seed_key, name, default_needs_datasheet FROM categories WHERE user_id = ?',
+      userId,
     );
-    const catById = new Map(existingCats.map((c) => [c.id, c]));
+    const catByKey = new Map<string, { id: string; name: string; default_needs_datasheet: number }>();
+    for (const c of existingCats) {
+      catByKey.set(c.id, c);
+      if (c.seed_key) {
+        catByKey.set(c.seed_key, c);
+      }
+    }
 
-    // Existing active components for duplicate detection
+    // Existing active components of this account for duplicate detection
     const existingComps = this.db.all<{ id: string; name: string; part_number: string; package_type: string }>(
-      'SELECT id, name, part_number, package_type FROM components WHERE deleted_at IS NULL',
+      'SELECT id, name, part_number, package_type FROM components WHERE user_id = ? AND deleted_at IS NULL',
+      userId,
     );
     const existingKeyMap = new Map<string, string>();
     for (const c of existingComps) {
@@ -297,7 +305,7 @@ export class ExcelImportService {
       const needsVerification = /待确认|推定|未标注/.test(`${partNumber} ${rawNote}`);
 
       const matchedCatId = classifyCategoryId(name, partNumber);
-      const catMeta = matchedCatId ? catById.get(matchedCatId) : undefined;
+      const catMeta = matchedCatId ? catByKey.get(matchedCatId) : undefined;
       const needsDatasheet = catMeta ? Boolean(catMeta.default_needs_datasheet) : true;
 
       // Resolve photo link on column H (or configured photo column)

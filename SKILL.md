@@ -5,7 +5,7 @@ description: Manage electronic & mechanical components, inventory stock, photos,
 
 # PartVault 智能体操作与官方数据手册收集规范
 
-你正在操作用户的自建元件管理系统 **PartVault**。所有写入动作都会记录完整审计日志（管理员可一键回滚），删除操作仅进入软删除回收站。
+你正在操作用户的自建元件管理系统 **PartVault**。你持有的 `pv_xxx` 密钥严格绑定对应用户账号，所有查询与写入均仅在所属账号的数据空间内隔离生效；所有写入动作都会记录完整审计日志（可在网页端一键回滚），删除操作仅进入该账号的软删除回收站。
 
 ## 1. 连接方式
 

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import type { Category, InventorySummary } from '@partvault/shared';
+import type { AuthActorInfo, Category, InventorySummary, UserAccount } from '@partvault/shared';
 import { api, setUnauthorizedHandler } from './api/client';
 import { AuthScreen } from './components/AuthScreen';
 import { Layout, type NavSection } from './components/Layout';
@@ -14,7 +14,7 @@ export const App: React.FC = () => {
     const saved = localStorage.getItem('pv_theme');
     if (saved === 'dark') return true;
     if (saved === 'light') return false;
-    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? false;
+    return window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true;
   });
 
   useEffect(() => {
@@ -25,28 +25,41 @@ export const App: React.FC = () => {
   const [authChecked, setAuthChecked] = useState(false);
   const [initialized, setInitialized] = useState(false);
   const [authenticated, setAuthenticated] = useState(false);
+  const [actor, setActor] = useState<AuthActorInfo | null>(null);
 
   const [nav, setNav] = useState<NavSection>('inventory');
   const [selectedComponentId, setSelectedComponentId] = useState<string | null>(null);
-  const [quickFilterSignal, setQuickFilterSignal] = useState<{
-    filter: 'lowStock' | 'missingDatasheet' | 'needsVerification' | null;
-    seq: number;
-  }>({ filter: null, seq: 0 });
+  const [initialDatasheetId, setInitialDatasheetId] = useState<string | null>(null);
+  const [inventoryRefreshSeq, setInventoryRefreshSeq] = useState(0);
 
   const [summary, setSummary] = useState<InventorySummary | null>(null);
   const [categories, setCategories] = useState<Category[]>([]);
+
+  const clearSessionState = useCallback(() => {
+    setAuthenticated(false);
+    setActor(null);
+    setSummary(null);
+    setCategories([]);
+    setSelectedComponentId(null);
+    setInitialDatasheetId(null);
+    setNav('inventory');
+    if (window.location.hash.startsWith('#/component/')) {
+      window.location.hash = '';
+    }
+  }, []);
 
   const checkAuth = useCallback(async () => {
     try {
       const status = await api.authStatus();
       setInitialized(status.initialized);
       setAuthenticated(status.authenticated);
+      setActor(status.actor);
     } catch {
-      setAuthenticated(false);
+      clearSessionState();
     } finally {
       setAuthChecked(true);
     }
-  }, []);
+  }, [clearSessionState]);
 
   const refreshGlobal = useCallback(async () => {
     try {
@@ -60,28 +73,29 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
-      setAuthenticated(false);
+      clearSessionState();
     });
     checkAuth();
     return () => setUnauthorizedHandler(null);
-  }, [checkAuth]);
+  }, [checkAuth, clearSessionState]);
 
   useEffect(() => {
-    if (authenticated) {
+    if (authenticated && actor) {
       refreshGlobal();
     }
-  }, [authenticated, refreshGlobal]);
+  }, [authenticated, actor, refreshGlobal]);
 
-  // Sync URL hash for clean browser back/forward on component detail
+  // Sync URL hash for deep links & browser back/forward on component detail drawer
   useEffect(() => {
     function syncFromHash() {
       const h = window.location.hash;
-      const m = h.match(/^#\/component\/(.+)$/);
+      const m = h.match(/^#\/component\/([^?]+)/);
       if (m) {
         setNav('inventory');
         setSelectedComponentId(decodeURIComponent(m[1]));
       } else {
         setSelectedComponentId(null);
+        setInitialDatasheetId(null);
       }
     }
     syncFromHash();
@@ -89,38 +103,52 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('hashchange', syncFromHash);
   }, []);
 
-  function openComponent(id: string) {
+  const openComponent = useCallback((id: string, datasheetId?: string | null) => {
     setSelectedComponentId(id);
+    setInitialDatasheetId(datasheetId ?? null);
     window.location.hash = `#/component/${encodeURIComponent(id)}`;
+  }, []);
+
+  const closeComponent = useCallback(() => {
+    setSelectedComponentId(null);
+    setInitialDatasheetId(null);
+    if (window.location.hash.startsWith('#/component/')) {
+      window.location.hash = '';
+    }
+  }, []);
+
+  function handleNavigate(section: NavSection) {
+    setNav(section);
+    closeComponent();
   }
 
-  function closeComponent() {
+  async function handleLogout() {
+    await api.logout().catch(() => {});
+    clearSessionState();
+  }
+
+  function handleAuthenticated(user: UserAccount) {
+    setInitialized(true);
+    setAuthenticated(true);
+    setActor({
+      type: 'user',
+      userId: user.id,
+      username: user.username,
+      role: user.role,
+      name: user.displayName,
+      permission: 'read_write',
+    });
+    setNav('inventory');
     setSelectedComponentId(null);
+    setInitialDatasheetId(null);
     if (window.location.hash.startsWith('#/component/')) {
       window.location.hash = '';
     }
   }
 
-  function handleNavigate(
-    section: NavSection,
-    quickFilter?: 'lowStock' | 'missingDatasheet' | 'needsVerification',
-  ) {
-    setNav(section);
-    closeComponent();
-    if (section === 'inventory' && quickFilter) {
-      setQuickFilterSignal((prev) => ({ filter: quickFilter, seq: prev.seq + 1 }));
-    }
-  }
-
-  async function handleLogout() {
-    await api.logout().catch(() => {});
-    setAuthenticated(false);
-    setSummary(null);
-  }
-
   if (!authChecked) {
     return (
-      <div className="min-h-screen flex items-center justify-center bg-[var(--bg-canvas)] text-sm text-[var(--ink-muted)]">
+      <div className="min-h-screen flex items-center justify-center bg-[var(--bg)] text-sm text-[var(--text-muted)]">
         正在连接元件管理系统...
       </div>
     );
@@ -132,16 +160,15 @@ export const App: React.FC = () => {
         initialized={initialized}
         dark={dark}
         onToggleDark={() => setDark((d) => !d)}
-        onAuthenticated={() => {
-          setInitialized(true);
-          setAuthenticated(true);
-        }}
+        onAuthenticated={handleAuthenticated}
       />
     );
   }
 
   return (
     <Layout
+      key={actor?.userId ?? 'anon'}
+      actor={actor}
       activeNav={nav}
       summary={summary}
       dark={dark}
@@ -149,26 +176,47 @@ export const App: React.FC = () => {
       onNavigate={handleNavigate}
       onLogout={handleLogout}
     >
-      {nav === 'inventory' && selectedComponentId ? (
-        <ComponentDetailPage
-          componentId={selectedComponentId}
-          categories={categories}
-          onBack={closeComponent}
-          onDataChanged={refreshGlobal}
-        />
-      ) : nav === 'inventory' ? (
-        <InventoryPage
-          categories={categories}
-          quickFilterSignal={quickFilterSignal}
-          onSelectComponent={openComponent}
-          onDataChanged={refreshGlobal}
-        />
+      {nav === 'inventory' ? (
+        <div className="relative flex-1 min-h-0 flex overflow-hidden">
+          {/* Keep InventoryPage mounted while detail drawer is open to preserve exact scroll & filter state */}
+          <InventoryPage
+            categories={categories}
+            summary={summary}
+            selectedComponentId={selectedComponentId}
+            refreshSeq={inventoryRefreshSeq}
+            onSelectComponent={openComponent}
+            onDataChanged={refreshGlobal}
+          />
+
+          {/* Right Slide-Over Component Detail & Datasheet Reader Drawer */}
+          {selectedComponentId && (
+            <div className="fixed inset-0 z-30 flex justify-end">
+              <div
+                className="fixed inset-0 bg-[var(--overlay-scrim)]"
+                onClick={closeComponent}
+              />
+              <div className="relative z-10 w-full lg:w-[min(90vw,1160px)] h-full bg-[var(--surface)] border-l border-[var(--border)] flex flex-col overflow-hidden shadow-2xl">
+                <ComponentDetailPage
+                  mode="drawer"
+                  componentId={selectedComponentId}
+                  initialDatasheetId={initialDatasheetId}
+                  categories={categories}
+                  onBack={closeComponent}
+                  onDataChanged={() => {
+                    void refreshGlobal();
+                    setInventoryRefreshSeq((n) => n + 1);
+                  }}
+                />
+              </div>
+            </div>
+          )}
+        </div>
       ) : nav === 'audit' ? (
         <AuditLogPage onDataChanged={refreshGlobal} />
       ) : nav === 'trash' ? (
         <TrashPage onDataChanged={refreshGlobal} />
       ) : (
-        <SettingsPage categories={categories} onDataChanged={refreshGlobal} />
+        <SettingsPage actor={actor} categories={categories} onDataChanged={refreshGlobal} />
       )}
     </Layout>
   );

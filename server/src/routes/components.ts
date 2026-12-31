@@ -28,12 +28,12 @@ export function createComponentsRouter(
   const pdfUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: config.maxDatasheetBytes } });
   const imgUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: config.maxImageBytes } });
 
-  router.get('/summary', auth.requireAuth(), (_req, res) => {
-    res.json(components.getSummary());
+  router.get('/summary', auth.requireAuth(), (req, res) => {
+    res.json(components.getSummary(req.actor!.userId));
   });
 
-  router.get('/facets', auth.requireAuth(), (_req, res) => {
-    res.json(components.getFacets());
+  router.get('/facets', auth.requireAuth(), (req, res) => {
+    res.json(components.getFacets(req.actor!.userId));
   });
 
   router.get('/', auth.requireAuth(), (req, res) => {
@@ -52,7 +52,7 @@ export function createComponentsRouter(
     const offset = req.query.offset ? Number(req.query.offset) : undefined;
 
     res.json(
-      components.list({
+      components.list(req.actor!.userId, {
         q,
         categoryId,
         packageType,
@@ -71,7 +71,7 @@ export function createComponentsRouter(
   });
 
   router.get('/:id', auth.requireAuth(), (req, res) => {
-    const detail = components.getDetail(String(req.params.id));
+    const detail = components.getDetail(req.actor!.userId, String(req.params.id));
     if (!detail) {
       res.status(404).json({ error: '元件不存在' });
       return;
@@ -135,7 +135,7 @@ export function createComponentsRouter(
   // ---- Component Datasheets ----
 
   router.get('/:id/datasheets', auth.requireAuth(), (req, res) => {
-    res.json({ items: datasheets.listByComponent(String(req.params.id)) });
+    res.json({ items: datasheets.listByComponent(req.actor!.userId, String(req.params.id)) });
   });
 
   router.post('/:id/datasheets/upload', auth.requireAuth({ write: true }), pdfUpload.single('file'), (req, res) => {
@@ -194,7 +194,7 @@ export function createComponentsRouter(
   // ---- Component Images ----
 
   router.get('/:id/images', auth.requireAuth(), (req, res) => {
-    res.json({ items: images.listByComponent(String(req.params.id)) });
+    res.json({ items: images.listByComponent(req.actor!.userId, String(req.params.id)) });
   });
 
   router.post('/:id/images', auth.requireAuth({ write: true }), imgUpload.single('file'), (req, res) => {

@@ -85,6 +85,7 @@ export class FileStorage {
          AND EXISTS (
            SELECT 1 FROM components c
            WHERE c.id = json_extract(a.before_snapshot_json, '$.component_id')
+             AND c.user_id = a.user_id
          )`,
       sha256,
     );

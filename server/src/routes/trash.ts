@@ -10,14 +10,14 @@ export function createTrashRouter(
 ): Router {
   const router = Router();
 
-  router.get('/', auth.requireAuth({ adminOnly: true }), (_req, res) => {
+  router.get('/', auth.requireAuth({ webOnly: true }), (req, res) => {
     res.json({
-      components: components.listDeleted(),
-      datasheets: datasheets.listDeleted(),
+      components: components.listDeleted(req.actor!.userId),
+      datasheets: datasheets.listDeleted(req.actor!.userId),
     });
   });
 
-  router.post('/components/:id/restore', auth.requireAuth({ adminOnly: true }), (req, res) => {
+  router.post('/components/:id/restore', auth.requireAuth({ webOnly: true }), (req, res) => {
     try {
       res.json(components.restore(String(req.params.id), req.actor!));
     } catch (err) {
@@ -25,7 +25,7 @@ export function createTrashRouter(
     }
   });
 
-  router.delete('/components/:id', auth.requireAuth({ adminOnly: true }), (req, res) => {
+  router.delete('/components/:id', auth.requireAuth({ webOnly: true }), (req, res) => {
     try {
       components.permanentDelete(String(req.params.id), req.actor!);
       res.json({ ok: true });
@@ -34,7 +34,7 @@ export function createTrashRouter(
     }
   });
 
-  router.post('/datasheets/:id/restore', auth.requireAuth({ adminOnly: true }), (req, res) => {
+  router.post('/datasheets/:id/restore', auth.requireAuth({ webOnly: true }), (req, res) => {
     try {
       res.json(datasheets.restore(String(req.params.id), req.actor!));
     } catch (err) {
@@ -42,7 +42,7 @@ export function createTrashRouter(
     }
   });
 
-  router.delete('/datasheets/:id', auth.requireAuth({ adminOnly: true }), (req, res) => {
+  router.delete('/datasheets/:id', auth.requireAuth({ webOnly: true }), (req, res) => {
     try {
       datasheets.permanentDelete(String(req.params.id), req.actor!);
       res.json({ ok: true });

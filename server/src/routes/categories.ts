@@ -6,8 +6,8 @@ import type { CategoryService } from '../services/categories.js';
 export function createCategoriesRouter(auth: AuthService, categories: CategoryService): Router {
   const router = Router();
 
-  router.get('/', auth.requireAuth(), (_req, res) => {
-    res.json({ items: categories.list() });
+  router.get('/', auth.requireAuth(), (req, res) => {
+    res.json({ items: categories.list(req.actor!.userId) });
   });
 
   router.post('/', auth.requireAuth({ write: true }), (req, res) => {
@@ -36,7 +36,7 @@ export function createCategoriesRouter(auth: AuthService, categories: CategorySe
     }
   });
 
-  router.delete('/:id', auth.requireAuth({ adminOnly: true }), (req, res) => {
+  router.delete('/:id', auth.requireAuth({ webOnly: true }), (req, res) => {
     try {
       categories.delete(String(req.params.id), req.actor!);
       res.json({ ok: true });

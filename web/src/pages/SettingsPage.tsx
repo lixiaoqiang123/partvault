@@ -1,34 +1,47 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  Ban,
   Bot,
   Check,
+  CheckCircle2,
   Copy,
   Download,
   FileSpreadsheet,
   FolderTree,
   Globe,
   KeyRound,
+  Lock,
   Plus,
+  Shield,
   ShieldCheck,
+  Ticket,
   Trash2,
+  UserPlus,
+  Users,
 } from 'lucide-react';
 import type {
   ApiToken,
+  AuthActorInfo,
   Category,
   ExcelImportPreview,
+  InviteCode,
   OfficialDomain,
   TokenPermission,
+  UserAccount,
+  UserRole,
 } from '@partvault/shared';
-import { api, formatDateTime } from '../api/client';
+import { api, copyTextToClipboard, formatDateTime } from '../api/client';
 
-type SettingsTab = 'agents' | 'excel' | 'categories' | 'domains' | 'security';
+type SettingsTab = 'agents' | 'excel' | 'categories' | 'domains' | 'accounts' | 'security';
 
 interface SettingsPageProps {
+  actor: AuthActorInfo | null;
   categories: Category[];
   onDataChanged: () => void;
 }
 
-export const SettingsPage: React.FC<SettingsPageProps> = ({ categories, onDataChanged }) => {
+export const SettingsPage: React.FC<SettingsPageProps> = ({ actor, categories, onDataChanged }) => {
+  const isAdmin = actor?.role === 'admin';
   const [tab, setTab] = useState<SettingsTab>('agents');
 
   // Agent Tokens & Skill
@@ -67,6 +80,26 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ categories, onDataCh
   const [passMsg, setPassMsg] = useState('');
   const [passErr, setPassErr] = useState('');
 
+  // Admin: Users & Invites
+  const [users, setUsers] = useState<UserAccount[]>([]);
+  const [invites, setInvites] = useState<InviteCode[]>([]);
+  const [accountErr, setAccountErr] = useState('');
+  const [accountMsg, setAccountMsg] = useState('');
+  const [newUsername, setNewUsername] = useState('');
+  const [newDisplayName, setNewDisplayName] = useState('');
+  const [newUserPass, setNewUserPass] = useState('');
+  const [newUserRole, setNewUserRole] = useState<UserRole>('user');
+  const [creatingUser, setCreatingUser] = useState(false);
+
+  const [resetTargetId, setResetTargetId] = useState<string | null>(null);
+  const [resetPasswordVal, setResetPasswordVal] = useState('');
+  const [resettingPassword, setResettingPassword] = useState(false);
+
+  const [inviteNote, setInviteNote] = useState('');
+  const [inviteMaxUses, setInviteMaxUses] = useState(1);
+  const [inviteExpireDays, setInviteExpireDays] = useState<string>('7');
+  const [newlyCreatedInvite, setNewlyCreatedInvite] = useState<string | null>(null);
+
   const loadTokens = useCallback(async () => {
     const res = await api.listTokens();
     setTokens(res.items);
@@ -77,14 +110,32 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ categories, onDataCh
     setDomains(res.items);
   }, []);
 
+  const loadAccountsAndInvites = useCallback(async () => {
+    if (!isAdmin) return;
+    try {
+      const [uRes, iRes] = await Promise.all([api.listUsers(), api.listInvites()]);
+      setUsers(uRes.items);
+      setInvites(iRes.items);
+    } catch (err) {
+      setAccountErr(err instanceof Error ? err.message : '加载账号与邀请码失败');
+    }
+  }, [isAdmin]);
+
   useEffect(() => {
     loadTokens();
     loadDomains();
     api.getSkillDoc().then((r) => setSkillContent(r.content)).catch(() => {});
   }, [loadTokens, loadDomains]);
 
+  useEffect(() => {
+    if (isAdmin && tab === 'accounts') {
+      void loadAccountsAndInvites();
+    }
+  }, [isAdmin, tab, loadAccountsAndInvites]);
+
   function copyText(key: string, text: string) {
-    navigator.clipboard.writeText(text).then(() => {
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) return;
       setCopiedId(key);
       setTimeout(() => setCopiedId(null), 1800);
     });
@@ -191,9 +242,146 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ categories, onDataCh
       setCurPass('');
       setNewPass('');
       setConfirmPass('');
-      setPassMsg('主密码已更新，其他设备的旧登录会话已自动失效。');
+      setPassMsg('登录密码已更新，其他设备的旧登录会话已自动失效。');
     } catch (err) {
       setPassErr(err instanceof Error ? err.message : '修改密码失败');
+    }
+  }
+
+  async function handleCreateUser(e: React.FormEvent) {
+    e.preventDefault();
+    setAccountErr('');
+    setAccountMsg('');
+    const cleanUser = newUsername.trim().toLowerCase();
+    if (!/^[a-z0-9][a-z0-9._-]{1,31}$/.test(cleanUser)) {
+      setAccountErr('用户名需为 2-32 位小写字母、数字、点、下划线或连字符，且以字母或数字开头');
+      return;
+    }
+    if (newUserPass.length < 6) {
+      setAccountErr('初始密码至少需要 6 位');
+      return;
+    }
+    setCreatingUser(true);
+    try {
+      const created = await api.createUser({
+        username: cleanUser,
+        displayName: newDisplayName.trim() || undefined,
+        password: newUserPass,
+        role: newUserRole,
+      });
+      setNewUsername('');
+      setNewDisplayName('');
+      setNewUserPass('');
+      setNewUserRole('user');
+      setAccountMsg(`已创建账号「${created.displayName} (@${created.username})」，并已自动初始化独立分类树与官方域名表。`);
+      await loadAccountsAndInvites();
+    } catch (err) {
+      setAccountErr(err instanceof Error ? err.message : '创建账号失败');
+    } finally {
+      setCreatingUser(false);
+    }
+  }
+
+  async function handleToggleUserDisabled(user: UserAccount) {
+    setAccountErr('');
+    setAccountMsg('');
+    const willDisable = !user.disabledAt;
+    if (willDisable && !window.confirm(`确定禁用账号「${user.displayName} (@${user.username})」？禁用后该账号的网页会话和全部 MCP 密钥将立即失效。`)) {
+      return;
+    }
+    try {
+      await api.updateUser(user.id, { disabled: willDisable });
+      setAccountMsg(willDisable ? `已禁用账号 @${user.username}` : `已重新启用账号 @${user.username}`);
+      await loadAccountsAndInvites();
+    } catch (err) {
+      setAccountErr(err instanceof Error ? err.message : '更新账号状态失败');
+    }
+  }
+
+  async function handleToggleUserRole(user: UserAccount) {
+    setAccountErr('');
+    setAccountMsg('');
+    const nextRole: UserRole = user.role === 'admin' ? 'user' : 'admin';
+    if (!window.confirm(`确定将账号 @${user.username} 角色调整为「${nextRole === 'admin' ? '管理员' : '普通用户'}」？`)) {
+      return;
+    }
+    try {
+      await api.updateUser(user.id, { role: nextRole });
+      setAccountMsg(`已更新账号 @${user.username} 角色为${nextRole === 'admin' ? '管理员' : '普通用户'}`);
+      await loadAccountsAndInvites();
+    } catch (err) {
+      setAccountErr(err instanceof Error ? err.message : '更新账号角色失败');
+    }
+  }
+
+  async function handleResetUserPassword(e: React.FormEvent, user: UserAccount) {
+    e.preventDefault();
+    setAccountErr('');
+    setAccountMsg('');
+    if (resetPasswordVal.length < 6) {
+      setAccountErr('新密码长度至少 6 位');
+      return;
+    }
+    setResettingPassword(true);
+    try {
+      await api.resetUserPassword(user.id, resetPasswordVal);
+      setResetTargetId(null);
+      setResetPasswordVal('');
+      setAccountMsg(`已重置账号 @${user.username} 的登录密码，其旧登录会话已失效。`);
+    } catch (err) {
+      setAccountErr(err instanceof Error ? err.message : '重置密码失败');
+    } finally {
+      setResettingPassword(false);
+    }
+  }
+
+  async function handleDeleteUser(user: UserAccount) {
+    setAccountErr('');
+    setAccountMsg('');
+    if (
+      !window.confirm(
+        `确定永久删除账号「${user.displayName} (@${user.username})」？\n\n该账号下的全部元件、数据手册记录、图片记录、书签、操作日志和 MCP 密钥将被彻底清除且不可恢复！（其他账号的数据不受影响）`,
+      )
+    ) {
+      return;
+    }
+    try {
+      await api.deleteUser(user.id);
+      setAccountMsg(`已彻底删除账号 @${user.username} 及其全部隔离数据。`);
+      await loadAccountsAndInvites();
+    } catch (err) {
+      setAccountErr(err instanceof Error ? err.message : '删除账号失败');
+    }
+  }
+
+  async function handleCreateInvite(e: React.FormEvent) {
+    e.preventDefault();
+    setAccountErr('');
+    setAccountMsg('');
+    try {
+      const expiresInDays = inviteExpireDays === 'never' ? null : Number(inviteExpireDays);
+      const res = await api.createInvite({
+        note: inviteNote.trim(),
+        maxUses: Math.max(1, Number(inviteMaxUses) || 1),
+        expiresInDays,
+      });
+      setNewlyCreatedInvite(res.plainCode);
+      setInviteNote('');
+      setInviteMaxUses(1);
+      await loadAccountsAndInvites();
+    } catch (err) {
+      setAccountErr(err instanceof Error ? err.message : '生成邀请码失败');
+    }
+  }
+
+  async function handleRevokeInvite(inv: InviteCode) {
+    if (!window.confirm(`确定吊销邀请码「${inv.codePrefix}••••」？吊销后无法再用于注册。`)) return;
+    setAccountErr('');
+    try {
+      await api.revokeInvite(inv.id);
+      await loadAccountsAndInvites();
+    } catch (err) {
+      setAccountErr(err instanceof Error ? err.message : '吊销邀请码失败');
     }
   }
 
@@ -218,7 +406,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ categories, onDataCh
     { id: 'excel', label: 'Excel 数据迁移', icon: <FileSpreadsheet className="w-4 h-4" /> },
     { id: 'categories', label: '分类与参数模板', icon: <FolderTree className="w-4 h-4" /> },
     { id: 'domains', label: '官方来源域名', icon: <Globe className="w-4 h-4" /> },
-    { id: 'security', label: '主密码安全', icon: <KeyRound className="w-4 h-4" /> },
+    ...(isAdmin ? [{ id: 'accounts' as const, label: '账号与邀请码', icon: <Users className="w-4 h-4" /> }] : []),
+    { id: 'security', label: '密码安全', icon: <KeyRound className="w-4 h-4" /> },
   ];
 
   return (
@@ -255,6 +444,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ categories, onDataCh
                   <p className="text-xs text-[var(--ink-muted)] mt-0.5">
                     为每个外部智能体（如 Antigravity、Claude Code、Cursor、OpenClaw）生成独立密钥，操作日志会按密钥名称准确区分操作者，随时可单独吊销。
                   </p>
+                  {actor && (
+                    <div className="mt-2 px-3 py-1.5 rounded-md bg-[var(--bg)] border border-[var(--border)] text-[var(--text-muted)] text-xs flex items-center gap-1.5">
+                      <Lock className="w-3.5 h-3.5 shrink-0 text-[var(--text-muted)]" />
+                      <span>
+                        账号数据隔离：此处生成的密钥仅绑定当前账号 <strong className="font-mono-tech text-[var(--text)]">@{actor.username}</strong>，通过 MCP / API 只能访问本账号自己的元件与手册数据。
+                      </span>
+                    </div>
+                  )}
                 </div>
 
                 <form onSubmit={handleCreateToken} className="flex flex-wrap items-center gap-2">
@@ -401,8 +598,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ categories, onDataCh
                 </p>
               </div>
 
-              <label className="flex flex-col items-center justify-center border border-dashed border-[var(--border-strong)] rounded-lg py-7 px-4 cursor-pointer hover:border-[var(--accent)] hover:bg-[var(--bg-subtle)] transition-colors">
-                <FileSpreadsheet className="w-7 h-7 text-[var(--accent)] mb-2" />
+              <label className="flex flex-col items-center justify-center border border-dashed border-[var(--border-strong)] rounded-lg py-7 px-4 cursor-pointer hover:border-[var(--accent)] hover:bg-[var(--surface-2)] transition-colors">
+                <FileSpreadsheet className="w-7 h-7 text-[var(--text-muted)] mb-2" />
                 <span className="text-sm font-medium text-[var(--ink-primary)]">
                   {excelFile ? excelFile.name : '点击选择 .xlsx 元器件库存表'}
                 </span>
@@ -510,9 +707,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ categories, onDataCh
                                 : `${r.quantity ?? 0} ${r.quantityUnit}`}
                             </td>
                             <td className="py-1.5 px-2.5 space-x-1">
-                              {r.marking && <span className="font-mono-tech px-1 rounded bg-[var(--accent-soft)] text-[var(--accent-ink)]">{r.marking}</span>}
-                              {r.needsVerification && <span className="px-1 rounded bg-[var(--warn-bg)] text-[var(--warn-ink)]">待核实</span>}
-                              {r.duplicateMatchId && <span className="px-1 rounded bg-[var(--bg-subtle)] text-[var(--ink-muted)]">已存在</span>}
+                              {r.marking && <span className="font-mono-tech px-1 rounded pv-badge-neutral">{r.marking}</span>}
+                              {r.needsVerification && <span className="px-1 rounded pv-badge-warning">待核实</span>}
+                              {r.duplicateMatchId && <span className="px-1 rounded pv-badge-neutral">已存在</span>}
                             </td>
                             <td className="py-1.5 px-2.5">
                               {r.imageFound ? (
@@ -669,10 +866,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ categories, onDataCh
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
-                        <ShieldCheck className={`w-3.5 h-3.5 shrink-0 ${d.tier === 'official' ? 'text-[var(--ok-ink)]' : 'text-[var(--accent)]'}`} />
-                        <span className="font-mono-tech font-medium text-[var(--ink-primary)] truncate">{d.domain}</span>
+                        <ShieldCheck className={`w-3.5 h-3.5 shrink-0 ${d.tier === 'official' ? 'text-[var(--text)]' : 'text-[var(--text-muted)]'}`} />
+                        <span className="font-mono-tech font-medium text-[var(--text)] truncate">{d.domain}</span>
                       </div>
-                      <div className="text-[11px] text-[var(--ink-muted)] truncate pl-5">{d.label}</div>
+                      <div className="text-[11px] text-[var(--text-muted)] truncate pl-5">{d.label}</div>
                     </div>
                     <button
                       type="button"
@@ -690,18 +887,324 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ categories, onDataCh
             </div>
           )}
 
-          {/* TAB 5: PASSWORD SECURITY */}
+          {/* TAB 5: ACCOUNTS & INVITE CODES (ADMIN ONLY) */}
+          {tab === 'accounts' && isAdmin && (
+            <>
+              <div className="px-4 py-3 rounded-lg bg-[var(--surface)] border border-[var(--border)] text-[var(--text-muted)] text-xs flex items-start gap-2">
+                <Shield className="w-4 h-4 shrink-0 mt-0.5 text-[var(--text)]" />
+                <div>
+                  <div className="font-semibold text-[var(--text)]">多账号严格数据隔离</div>
+                  <div className="mt-0.5">
+                    管理员仅负责开设/管理账号与注册邀请码。每个账号的元件库存、分类、官方域名、数据手册、操作日志及 MCP 密钥均严格按账号隔离，管理员在工作台也只能查看自己账号下的数据。
+                  </div>
+                </div>
+              </div>
+
+              {accountErr && (
+                <div className="text-xs px-3.5 py-2.5 rounded-md bg-[var(--danger-bg)] text-[var(--danger-ink)]">
+                  {accountErr}
+                </div>
+              )}
+              {accountMsg && (
+                <div className="text-xs px-3.5 py-2.5 rounded-md bg-[var(--ok-bg)] text-[var(--ok-ink)]">
+                  {accountMsg}
+                </div>
+              )}
+
+              <div className="pv-card p-5 space-y-4">
+                <div>
+                  <h3 className="text-sm font-semibold text-[var(--text)] flex items-center gap-1.5">
+                    <UserPlus className="w-4 h-4 text-[var(--text-muted)]" /> 账号管理 (<span className="pv-tabular">{users.length}</span>)
+                  </h3>
+                  <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                    直接为成员开设新账号，或管理现有账号的角色、启用状态与密码重置。禁用账号会立即使该账号的网页会话与全部 MCP 密钥失效。
+                  </p>
+                </div>
+
+                <form onSubmit={handleCreateUser} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2 p-3.5 rounded-lg bg-[var(--bg-subtle)]">
+                  <input
+                    type="text"
+                    required
+                    value={newUsername}
+                    onChange={(e) => setNewUsername(e.target.value)}
+                    placeholder="用户名（如 zhangsan）"
+                    className="pv-input px-3 py-1.5 text-xs font-mono-tech"
+                  />
+                  <input
+                    type="text"
+                    value={newDisplayName}
+                    onChange={(e) => setNewDisplayName(e.target.value)}
+                    placeholder="显示名称（选填）"
+                    className="pv-input px-3 py-1.5 text-xs"
+                  />
+                  <input
+                    type="password"
+                    required
+                    value={newUserPass}
+                    onChange={(e) => setNewUserPass(e.target.value)}
+                    placeholder="初始密码（至少 6 位）"
+                    className="pv-input px-3 py-1.5 text-xs"
+                  />
+                  <select
+                    value={newUserRole}
+                    onChange={(e) => setNewUserRole(e.target.value as UserRole)}
+                    className="pv-input px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="user">普通用户</option>
+                    <option value="admin">管理员</option>
+                  </select>
+                  <button
+                    type="submit"
+                    disabled={creatingUser}
+                    className="pv-btn-primary px-3 py-1.5 text-xs flex items-center justify-center gap-1"
+                  >
+                    <Plus className="w-3.5 h-3.5" /> {creatingUser ? '创建中...' : '创建账号'}
+                  </button>
+                </form>
+
+                <div className="divide-y divide-[var(--border-color)] border border-[var(--border-color)] rounded-lg overflow-hidden">
+                  {users.map((u) => {
+                    const isSelf = u.id === actor?.userId;
+                    const isDisabled = Boolean(u.disabledAt);
+                    return (
+                      <div key={u.id} className="px-4 py-3 bg-[var(--bg-surface)] space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-medium text-sm text-[var(--ink-primary)]">{u.displayName}</span>
+                              <span className="font-mono-tech text-xs text-[var(--ink-secondary)]">@{u.username}</span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[11px] pv-badge-neutral ${
+                                  u.role === 'admin' ? 'text-[var(--text)] font-medium' : ''
+                                }`}
+                              >
+                                {u.role === 'admin' ? '管理员' : '普通用户'}
+                              </span>
+                              {isSelf && (
+                                <span className="px-1.5 py-0.5 rounded text-[11px] pv-badge-neutral text-[var(--text)]">
+                                  当前登录
+                                </span>
+                              )}
+                              {isDisabled && (
+                                <span className="px-1.5 py-0.5 rounded text-[11px] bg-[var(--danger-bg)] text-[var(--danger-ink)]">
+                                  已禁用
+                                </span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-[var(--ink-muted)] mt-0.5">
+                              创建于 {formatDateTime(u.createdAt)}
+                              {u.disabledAt ? ` · 禁用于 ${formatDateTime(u.disabledAt)}` : ''}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            {!isSelf && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setResetTargetId(resetTargetId === u.id ? null : u.id);
+                                    setResetPasswordVal('');
+                                  }}
+                                  className="pv-btn-ghost px-2.5 py-1 text-xs"
+                                >
+                                  重置密码
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleUserRole(u)}
+                                  className="pv-btn-ghost px-2.5 py-1 text-xs"
+                                >
+                                  {u.role === 'admin' ? '降为普通用户' : '设为管理员'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleToggleUserDisabled(u)}
+                                  className={`pv-btn-ghost px-2.5 py-1 text-xs flex items-center gap-1 ${
+                                    isDisabled ? 'text-[var(--ok-ink)]' : 'text-[var(--warn-ink)]'
+                                  }`}
+                                >
+                                  {isDisabled ? <CheckCircle2 className="w-3.5 h-3.5" /> : <Ban className="w-3.5 h-3.5" />}
+                                  {isDisabled ? '启用' : '禁用'}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteUser(u)}
+                                  className="pv-btn-ghost px-2 py-1 text-xs text-[var(--danger-ink)] flex items-center gap-1"
+                                  title="彻底删除账号及其全部数据"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" /> 删除
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+
+                        {resetTargetId === u.id && (
+                          <form
+                            onSubmit={(e) => handleResetUserPassword(e, u)}
+                            className="flex flex-wrap items-center gap-2 pt-2 border-t border-[var(--border-color)]"
+                          >
+                            <input
+                              type="password"
+                              required
+                              autoFocus
+                              value={resetPasswordVal}
+                              onChange={(e) => setResetPasswordVal(e.target.value)}
+                              placeholder={`为 @${u.username} 设置新密码（至少 6 位）`}
+                              className="pv-input flex-1 min-w-[200px] px-3 py-1.5 text-xs"
+                            />
+                            <button
+                              type="submit"
+                              disabled={resettingPassword}
+                              className="pv-btn-primary px-3 py-1.5 text-xs"
+                            >
+                              {resettingPassword ? '重置中...' : '确认重置'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setResetTargetId(null);
+                                setResetPasswordVal('');
+                              }}
+                              className="pv-btn-ghost px-2.5 py-1.5 text-xs"
+                            >
+                              取消
+                            </button>
+                          </form>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="pv-card p-5 space-y-4">
+                <div>
+                  <h3 className="text-sm font-semibold text-[var(--text)] flex items-center gap-1.5">
+                    <Ticket className="w-4 h-4 text-[var(--text-muted)]" /> 注册邀请码
+                  </h3>
+                  <p className="text-xs text-[var(--ink-muted)] mt-0.5">
+                    生成单次或多次使用的注册邀请码发给成员，成员可在登录页切换到「邀请码注册」自助开通独立账号。
+                  </p>
+                </div>
+
+                <form onSubmit={handleCreateInvite} className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={inviteNote}
+                    onChange={(e) => setInviteNote(e.target.value)}
+                    placeholder="备注（如：发给硬件组新同学）"
+                    className="pv-input flex-1 min-w-[180px] px-3 py-1.5 text-xs"
+                  />
+                  <div className="flex items-center gap-1.5 text-xs text-[var(--ink-secondary)]">
+                    <span>可用次数</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={100}
+                      value={inviteMaxUses}
+                      onChange={(e) => setInviteMaxUses(Number(e.target.value))}
+                      className="pv-input w-20 px-2.5 py-1.5 text-xs font-mono-tech"
+                    />
+                  </div>
+                  <select
+                    value={inviteExpireDays}
+                    onChange={(e) => setInviteExpireDays(e.target.value)}
+                    className="pv-input px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="1">1 天后过期</option>
+                    <option value="7">7 天后过期</option>
+                    <option value="30">30 天后过期</option>
+                    <option value="never">永不过期</option>
+                  </select>
+                  <button type="submit" className="pv-btn-primary px-3.5 py-1.5 text-xs flex items-center gap-1">
+                    <Plus className="w-3.5 h-3.5" /> 生成邀请码
+                  </button>
+                </form>
+
+                {newlyCreatedInvite && (
+                  <div className="p-3.5 rounded-lg bg-[var(--ok-bg)] text-[var(--ok-ink)] space-y-2">
+                    <div className="text-xs font-semibold">新邀请码已生成（仅完整展示这一次，请立刻复制发送）：</div>
+                    <div className="flex items-center gap-2">
+                      <code className="font-mono-tech text-xs px-2.5 py-1.5 rounded bg-[var(--bg-surface)] text-[var(--ink-primary)] flex-1 break-all border border-[var(--border-color)]">
+                        {newlyCreatedInvite}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => copyText('new-invite', newlyCreatedInvite)}
+                        className="pv-btn-primary px-3 py-1.5 text-xs flex items-center gap-1 shrink-0"
+                      >
+                        {copiedId === 'new-invite' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        {copiedId === 'new-invite' ? '已复制' : '复制邀请码'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="divide-y divide-[var(--border-color)] border border-[var(--border-color)] rounded-lg overflow-hidden">
+                  {invites.length === 0 ? (
+                    <div className="p-4 text-xs text-center text-[var(--ink-muted)]">尚未生成注册邀请码</div>
+                  ) : (
+                    invites.map((inv) => {
+                      const expired = Boolean(inv.expiresAt && new Date(inv.expiresAt).getTime() <= Date.now());
+                      const exhausted = inv.usedCount >= inv.maxUses;
+                      const active = !inv.revokedAt && !expired && !exhausted;
+                      return (
+                        <div key={inv.id} className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs bg-[var(--bg-surface)]">
+                          <div>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="font-mono-tech font-medium text-[var(--ink-primary)]">{inv.codePrefix}••••</span>
+                              {inv.note && <span className="text-[var(--ink-secondary)]">{inv.note}</span>}
+                              <span className="font-mono-tech px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-secondary)]">
+                                已用 {inv.usedCount} / {inv.maxUses}
+                              </span>
+                              {inv.revokedAt ? (
+                                <span className="px-1.5 py-0.5 rounded bg-[var(--danger-bg)] text-[var(--danger-ink)]">已吊销</span>
+                              ) : exhausted ? (
+                                <span className="px-1.5 py-0.5 rounded bg-[var(--bg-subtle)] text-[var(--ink-muted)]">已用完</span>
+                              ) : expired ? (
+                                <span className="px-1.5 py-0.5 rounded bg-[var(--warn-bg)] text-[var(--warn-ink)]">已过期</span>
+                              ) : (
+                                <span className="px-1.5 py-0.5 rounded bg-[var(--ok-bg)] text-[var(--ok-ink)]">可用</span>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-[var(--ink-muted)] mt-0.5">
+                              创建于 {formatDateTime(inv.createdAt)} · 有效期：{inv.expiresAt ? formatDateTime(inv.expiresAt) : '永不过期'}
+                            </div>
+                          </div>
+                          {active && (
+                            <button
+                              type="button"
+                              onClick={() => handleRevokeInvite(inv)}
+                              className="pv-btn-ghost px-2.5 py-1 text-xs text-[var(--danger-ink)]"
+                            >
+                              吊销
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+            </>
+          )}
+
+          {/* TAB 6: PASSWORD SECURITY */}
           {tab === 'security' && (
             <div className="pv-card p-5 max-w-md space-y-4">
               <div>
-                <h3 className="text-sm font-semibold text-[var(--ink-primary)]">修改管理员登录主密码</h3>
+                <h3 className="text-sm font-semibold text-[var(--ink-primary)]">
+                  修改登录密码{actor ? `（@${actor.username}）` : ''}
+                </h3>
                 <p className="text-xs text-[var(--ink-muted)] mt-0.5">
-                  修改主密码后，其他设备的网页登录会话会立即退出，但已签发的智能体 API Token 不受影响。
+                  修改密码后，本账号在其他设备的网页登录会话会立即退出，但已签发的智能体 API Token 不受影响。
                 </p>
               </div>
               <form onSubmit={handleChangePassword} className="space-y-3">
                 <div>
-                  <label className="block text-xs text-[var(--ink-secondary)] mb-1">当前主密码</label>
+                  <label className="block text-xs text-[var(--ink-secondary)] mb-1">当前密码</label>
                   <input
                     type="password"
                     required
@@ -711,7 +1214,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ categories, onDataCh
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-[var(--ink-secondary)] mb-1">新主密码（至少 6 位）</label>
+                  <label className="block text-xs text-[var(--ink-secondary)] mb-1">新密码（至少 6 位）</label>
                   <input
                     type="password"
                     required
@@ -721,7 +1224,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ categories, onDataCh
                   />
                 </div>
                 <div>
-                  <label className="block text-xs text-[var(--ink-secondary)] mb-1">确认新主密码</label>
+                  <label className="block text-xs text-[var(--ink-secondary)] mb-1">确认新密码</label>
                   <input
                     type="password"
                     required
@@ -733,7 +1236,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({ categories, onDataCh
                 {passErr && <div className="text-xs px-3 py-2 rounded bg-[var(--danger-bg)] text-[var(--danger-ink)]">{passErr}</div>}
                 {passMsg && <div className="text-xs px-3 py-2 rounded bg-[var(--ok-bg)] text-[var(--ok-ink)]">{passMsg}</div>}
                 <button type="submit" className="pv-btn-primary px-4 py-2 text-sm">
-                  更新主密码
+                  更新密码
                 </button>
               </form>
             </div>

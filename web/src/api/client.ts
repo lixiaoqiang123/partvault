@@ -1,6 +1,7 @@
 import type {
   ApiToken,
   AuditLog,
+  AuthActorInfo,
   Category,
   ComponentDetail,
   ComponentImage,
@@ -11,9 +12,12 @@ import type {
   ExcelImportPreview,
   ImageKind,
   InventorySummary,
+  InviteCode,
   NoteColor,
   OfficialDomain,
   TokenPermission,
+  UserAccount,
+  UserRole,
 } from '@partvault/shared';
 
 export class ApiError extends Error {
@@ -58,11 +62,19 @@ async function request<T>(url: string, init: RequestInit = {}): Promise<T> {
 export const api = {
   // Auth
   authStatus: () =>
-    request<{ initialized: boolean; authenticated: boolean; actor: { type: string; name: string; permission: string } | null }>(
-      '/api/v1/auth/status',
-    ),
-  setupPassword: (password: string) => request<{ ok: boolean }>('/api/v1/auth/setup', { method: 'POST', body: JSON.stringify({ password }) }),
-  login: (password: string) => request<{ ok: boolean }>('/api/v1/auth/login', { method: 'POST', body: JSON.stringify({ password }) }),
+    request<{ initialized: boolean; authenticated: boolean; actor: AuthActorInfo | null }>('/api/v1/auth/status'),
+  setupAdmin: (body: { username?: string; displayName?: string; password: string }) =>
+    request<{ ok: boolean; user: UserAccount }>('/api/v1/auth/setup', { method: 'POST', body: JSON.stringify(body) }),
+  login: (username: string, password: string) =>
+    request<{ ok: boolean; user: UserAccount }>('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    }),
+  register: (body: { inviteCode: string; username: string; displayName?: string; password: string }) =>
+    request<{ ok: boolean; user: UserAccount }>('/api/v1/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
   logout: () => request<{ ok: boolean }>('/api/v1/auth/logout', { method: 'POST' }),
   changePassword: (currentPassword: string, newPassword: string) =>
     request<{ ok: boolean }>('/api/v1/auth/password', {
@@ -76,6 +88,26 @@ export const api = {
       body: JSON.stringify({ name, permission }),
     }),
   revokeToken: (id: string) => request<{ ok: boolean }>(`/api/v1/auth/tokens/${id}`, { method: 'DELETE' }),
+
+  // Admin: Users & Invite Codes
+  listUsers: () => request<{ items: UserAccount[] }>('/api/v1/users'),
+  createUser: (body: { username: string; displayName?: string; password: string; role?: UserRole }) =>
+    request<UserAccount>('/api/v1/users', { method: 'POST', body: JSON.stringify(body) }),
+  updateUser: (id: string, body: { displayName?: string; role?: UserRole; disabled?: boolean }) =>
+    request<UserAccount>(`/api/v1/users/${id}`, { method: 'PATCH', body: JSON.stringify(body) }),
+  resetUserPassword: (id: string, newPassword: string) =>
+    request<{ ok: boolean; user: UserAccount }>(`/api/v1/users/${id}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ newPassword }),
+    }),
+  deleteUser: (id: string) => request<{ ok: boolean }>(`/api/v1/users/${id}`, { method: 'DELETE' }),
+  listInvites: () => request<{ items: InviteCode[] }>('/api/v1/invites'),
+  createInvite: (body: { note?: string; maxUses?: number; expiresInDays?: number | null }) =>
+    request<{ invite: InviteCode; plainCode: string }>('/api/v1/invites', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  revokeInvite: (id: string) => request<{ ok: boolean }>(`/api/v1/invites/${id}`, { method: 'DELETE' }),
 
   // Summary & Facets
   getSummary: () => request<InventorySummary>('/api/v1/components/summary'),
@@ -115,6 +147,7 @@ export const api = {
   deleteComponent: (id: string) => request<{ ok: boolean }>(`/api/v1/components/${id}`, { method: 'DELETE' }),
 
   // Datasheets
+  listDatasheets: (componentId: string) => request<{ items: Datasheet[] }>(`/api/v1/components/${componentId}/datasheets`),
   uploadDatasheet: (
     componentId: string,
     file: File,
@@ -230,4 +263,34 @@ export function formatStockDisplay(item: Pick<ComponentItem, 'quantity' | 'quant
   if (item.stockNote && item.quantity !== null) return `${item.quantity} ${item.quantityUnit}（${item.stockNote}）`;
   if (item.quantity === null) return '未计数';
   return `${item.quantity} ${item.quantityUnit}`;
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback to execCommand below for restricted / non-HTTPS contexts
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  try {
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
 }

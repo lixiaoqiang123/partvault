@@ -6,13 +6,14 @@ export function createImagesRouter(auth: AuthService, images: ImageService): Rou
   const router = Router();
 
   router.get('/:id/file', auth.requireAuth(), (req, res) => {
-    const resolved = images.resolveFile(String(req.params.id));
+    const resolved = images.resolveFile(req.actor!.userId, String(req.params.id));
     if (!resolved) {
       res.status(404).json({ error: '图片文件不存在' });
       return;
     }
     res.setHeader('Content-Type', resolved.image.mimeType);
-    res.setHeader('Cache-Control', 'private, max-age=604800');
+    res.setHeader('Cache-Control', 'private, no-cache');
+    res.setHeader('Vary', 'Cookie, Authorization');
     res.sendFile(resolved.filePath);
   });
 

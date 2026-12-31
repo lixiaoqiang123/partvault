@@ -45,21 +45,21 @@ function buildMcpServer(deps: McpDeps, actor: AuthActor): McpServer {
 
   server.tool(
     'get_inventory_summary',
-    '获取元件库概览统计（总元件数、低库存预警数、缺官方数据手册数、待核实数、手册数、图片数）。',
+    '获取当前账号元件库概览统计（总元件数、低库存预警数、缺官方数据手册数、待核实数、手册数、图片数）。',
     {},
-    async () => okJson(deps.components.getSummary()),
+    async () => okJson(deps.components.getSummary(actor.userId)),
   );
 
   server.tool(
     'list_categories',
-    '列出全部元器件与机械结构件分类树（含默认参数模板与是否需要数据手册标志）。',
+    '列出当前账号的全部元器件与机械结构件分类树（含默认参数模板与是否需要数据手册标志）。',
     {},
-    async () => okJson({ items: deps.categories.list() }),
+    async () => okJson({ items: deps.categories.list(actor.userId) }),
   );
 
   server.tool(
     'search_components',
-    '按关键词（型号、名称、厂商、丝印、封装、库位、参数、标签）、分类、低库存、缺数据手册或待确认状态搜索元件。',
+    '在当前账号数据范围内，按关键词（型号、名称、厂商、丝印、封装、库位、参数、标签）、分类、低库存、缺数据手册或待确认状态搜索元件。',
     {
       q: z.string().optional().describe('搜索关键词，支持空格分词（如 "0603 10uF" 或丝印 "A19T"）'),
       categoryId: z.string().optional().describe('分类 ID（自动包含子分类）'),
@@ -73,17 +73,17 @@ function buildMcpServer(deps: McpDeps, actor: AuthActor): McpServer {
       limit: z.number().int().min(1).max(200).optional().default(50),
       offset: z.number().int().min(0).optional().default(0),
     },
-    async (args) => okJson(deps.components.list(args)),
+    async (args) => okJson(deps.components.list(actor.userId, args)),
   );
 
   server.tool(
     'get_component',
-    '获取单个元件完整详情，包括全部规格参数、已关联数据手册列表、照片/订单截图列表以及近期出入库流水。',
+    '获取当前账号单个元件完整详情，包括全部规格参数、已关联数据手册列表、照片/订单截图列表以及近期出入库流水。',
     {
       componentId: z.string().min(1).describe('元件 ID'),
     },
     async ({ componentId }) => {
-      const detail = deps.components.getDetail(componentId);
+      const detail = deps.components.getDetail(actor.userId, componentId);
       if (!detail) return errText('未找到该元件（可能不存在或已在回收站中）');
       return okJson(detail);
     },
@@ -91,19 +91,19 @@ function buildMcpServer(deps: McpDeps, actor: AuthActor): McpServer {
 
   server.tool(
     'list_missing_datasheets',
-    '列出所有标记需要数据手册（needsDatasheet=true）但当前尚未收集任何官方 PDF 数据手册的元件，便于智能体批量检索并补充官方手册。',
+    '列出当前账号所有标记需要数据手册（needsDatasheet=true）但当前尚未收集任何官方 PDF 数据手册的元件，便于智能体批量检索并补充官方手册。',
     {
       limit: z.number().int().min(1).max(200).optional().default(100),
     },
     async ({ limit }) => {
-      const res = deps.components.list({ missingDatasheetOnly: true, limit });
+      const res = deps.components.list(actor.userId, { missingDatasheetOnly: true, limit });
       return okJson(res);
     },
   );
 
   server.tool(
     'create_component',
-    '新建一个元器件或结构件记录。所有变更将自动记录操作审计日志，可由管理员一键回滚。',
+    '在当前账号下新建一个元器件或结构件记录。所有变更将自动记录操作审计日志，可在网页端一键回滚。',
     {
       name: z.string().min(1).describe('元件类型/名称，如 LDO 稳压芯片、单片机、贴片电容'),
       partNumber: z.string().min(1).describe('型号或核心规格，如 XC6206P332MR、STM32F071CBU6'),
@@ -189,7 +189,7 @@ function buildMcpServer(deps: McpDeps, actor: AuthActor): McpServer {
 
   server.tool(
     'delete_component',
-    '将元件移入软删除回收站（不会永久删除，管理员可在网页回收站恢复或彻底清理）。',
+    '将当前账号的元件移入软删除回收站（不会永久删除，可在网页回收站恢复或彻底清理）。',
     {
       componentId: z.string().min(1).describe('元件 ID'),
     },
@@ -270,11 +270,11 @@ function buildMcpServer(deps: McpDeps, actor: AuthActor): McpServer {
 
   server.tool(
     'list_datasheet_notes',
-    '查看某份数据手册的所有页码书签与阅读笔记。',
+    '查看当前账号某份数据手册的所有页码书签与阅读笔记。',
     {
       datasheetId: z.string().min(1).describe('数据手册 ID'),
     },
-    async ({ datasheetId }) => okJson({ items: deps.datasheets.listNotes(datasheetId) }),
+    async ({ datasheetId }) => okJson({ items: deps.datasheets.listNotes(actor.userId, datasheetId) }),
   );
 
   server.tool(

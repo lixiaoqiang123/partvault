@@ -30,21 +30,22 @@ export class ImageService {
     private readonly allowUnsafeFetchForTests = false,
   ) {}
 
-  public listByComponent(componentId: string): ComponentImage[] {
+  public listByComponent(userId: string, componentId: string): ComponentImage[] {
     const rows = this.db.all<RawImageRow>(
-      'SELECT * FROM component_images WHERE component_id = ? ORDER BY sort_order ASC, created_at ASC',
+      'SELECT * FROM component_images WHERE user_id = ? AND component_id = ? ORDER BY sort_order ASC, created_at ASC',
+      userId,
       componentId,
     );
     return rows.map(mapImage);
   }
 
-  public getById(id: string): ComponentImage | null {
-    const row = this.db.get<RawImageRow>('SELECT * FROM component_images WHERE id = ?', id);
+  public getById(userId: string, id: string): ComponentImage | null {
+    const row = this.db.get<RawImageRow>('SELECT * FROM component_images WHERE id = ? AND user_id = ?', id, userId);
     return row ? mapImage(row) : null;
   }
 
-  public resolveFile(id: string): { image: ComponentImage; filePath: string } | null {
-    const image = this.getById(id);
+  public resolveFile(userId: string, id: string): { image: ComponentImage; filePath: string } | null {
+    const image = this.getById(userId, id);
     if (!image) return null;
     const filePath = this.storage.resolveImagePath(image.sha256, image.mimeType);
     if (!filePath) return null;
@@ -62,9 +63,11 @@ export class ImageService {
     },
     actor: AuthActor,
   ): ComponentImage {
+    const userId = actor.userId;
     const comp = this.db.get<{ id: string; part_number: string; name: string }>(
-      'SELECT id, part_number, name FROM components WHERE id = ? AND deleted_at IS NULL',
+      'SELECT id, part_number, name FROM components WHERE id = ? AND user_id = ? AND deleted_at IS NULL',
       params.componentId,
+      userId,
     );
     if (!comp) throw new Error('元件不存在或已在回收站中');
 
@@ -82,7 +85,8 @@ export class ImageService {
 
     // Avoid linking the exact same image sha256 twice to the same component
     const existing = this.db.get<RawImageRow>(
-      'SELECT * FROM component_images WHERE component_id = ? AND sha256 = ?',
+      'SELECT * FROM component_images WHERE user_id = ? AND component_id = ? AND sha256 = ?',
+      userId,
       params.componentId,
       saved.sha256,
     );
@@ -91,7 +95,11 @@ export class ImageService {
     }
 
     const maxOrder =
-      this.db.get<{ m: number | null }>('SELECT MAX(sort_order) as m FROM component_images WHERE component_id = ?', params.componentId)?.m ?? -1;
+      this.db.get<{ m: number | null }>(
+        'SELECT MAX(sort_order) as m FROM component_images WHERE user_id = ? AND component_id = ?',
+        userId,
+        params.componentId,
+      )?.m ?? -1;
 
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
@@ -100,9 +108,10 @@ export class ImageService {
     const caption = params.caption ?? '';
 
     this.db.run(
-      `INSERT INTO component_images (id, component_id, kind, caption, sha256, mime_type, file_name, file_size, sort_order, uploaded_by, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO component_images (id, user_id, component_id, kind, caption, sha256, mime_type, file_name, file_size, sort_order, uploaded_by, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
+      userId,
       params.componentId,
       kind,
       caption,
@@ -115,7 +124,7 @@ export class ImageService {
       now,
     );
 
-    const row = this.db.get<RawImageRow>('SELECT * FROM component_images WHERE id = ?', id)!;
+    const row = this.db.get<RawImageRow>('SELECT * FROM component_images WHERE id = ? AND user_id = ?', id, userId)!;
     if (!params.skipAudit) {
       this.audit.record({
         actor,
@@ -140,6 +149,13 @@ export class ImageService {
     },
     actor: AuthActor,
   ): Promise<ComponentImage> {
+    const comp = this.db.get<{ id: string }>(
+      'SELECT id FROM components WHERE id = ? AND user_id = ? AND deleted_at IS NULL',
+      params.componentId,
+      actor.userId,
+    );
+    if (!comp) throw new Error('元件不存在或已在回收站中');
+
     const fetched = await safeFetchBuffer(params.url, {
       maxBytes: this.config.maxImageBytes,
       allowUnsafeLocalForTests: this.allowUnsafeFetchForTests,
@@ -159,10 +175,15 @@ export class ImageService {
   }
 
   public delete(id: string, actor: AuthActor): void {
-    const row = this.db.get<RawImageRow>('SELECT * FROM component_images WHERE id = ?', id);
+    const userId = actor.userId;
+    const row = this.db.get<RawImageRow>('SELECT * FROM component_images WHERE id = ? AND user_id = ?', id, userId);
     if (!row) throw new Error('图片不存在');
-    const comp = this.db.get<{ part_number: string }>('SELECT part_number FROM components WHERE id = ?', row.component_id);
-    this.db.run('DELETE FROM component_images WHERE id = ?', id);
+    const comp = this.db.get<{ part_number: string }>(
+      'SELECT part_number FROM components WHERE id = ? AND user_id = ?',
+      row.component_id,
+      userId,
+    );
+    this.db.run('DELETE FROM component_images WHERE id = ? AND user_id = ?', id, userId);
     this.audit.record({
       actor,
       action: 'image.delete',

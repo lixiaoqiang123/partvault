@@ -5,9 +5,12 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import crypto from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import JSZip from 'jszip';
 import { createApp } from '../app.js';
 import { parseTrustProxy } from '../config.js';
+import { hashPasswordSync, sha256Hex } from '../services/auth.js';
 import { assertSafePublicUrl, isPrivateOrReservedIp, safeFetchBuffer, singlePinnedRequest } from '../services/net.js';
 
 // Minimal valid 2-page PDF buffer with %PDF-1.4, /Type /Pages /Count 2, and %%EOF
@@ -1175,6 +1178,805 @@ test('Audit Round-2 Fixes: concurrent setup race, trust proxy isolation, trash d
     } finally {
       ipv4Server.closeAllConnections?.();
       await new Promise<void>((resolve) => ipv4Server.close(() => resolve()));
+    }
+  }
+});
+
+test('Multi-Account Isolation: legacy v1->v2 migration, admin/invite accounts, invite race, strict Web/File/MCP tenant isolation, disable revocation & shared blob GC', async () => {
+  // ---- Part 1: Legacy v1 SQLite database lossless migration to v2 ----
+  {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'partvault-v1-migrate-'));
+    const dbPath = path.join(tmpDir, 'partvault.db');
+    const dsDir = path.join(tmpDir, 'datasheets');
+    const imgDir = path.join(tmpDir, 'images');
+    fs.mkdirSync(dsDir, { recursive: true });
+    fs.mkdirSync(imgDir, { recursive: true });
+
+    const pdfBuf = makeMinimalPdf(2);
+    const realPdfSha = crypto.createHash('sha256').update(pdfBuf).digest('hex');
+    const realImgSha = crypto.createHash('sha256').update(TINY_PNG).digest('hex');
+    fs.writeFileSync(path.join(dsDir, `${realPdfSha}.pdf`), pdfBuf);
+    fs.writeFileSync(path.join(imgDir, `${realImgSha}.png`), TINY_PNG);
+
+    const legacySessionRaw = 'legacy-session-token-123456';
+    const legacyApiTokenRaw = 'pv_legacy_token_abcdef123456';
+    const now = '2026-01-01T00:00:00.000Z';
+    const future = '2035-01-01T00:00:00.000Z';
+
+    // Construct an exact v1 schema database (without user_id anywhere)
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec(`
+      PRAGMA foreign_keys = ON;
+      CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE admin_sessions (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL, created_at TEXT NOT NULL);
+      CREATE TABLE api_tokens (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_prefix TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, permission TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT, created_at TEXT NOT NULL);
+      CREATE TABLE categories (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT REFERENCES categories(id) ON DELETE SET NULL, default_needs_datasheet INTEGER NOT NULL DEFAULT 1, spec_template_json TEXT NOT NULL DEFAULT '[]', sort_order INTEGER NOT NULL DEFAULT 100, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE components (id TEXT PRIMARY KEY, name TEXT NOT NULL, part_number TEXT NOT NULL, manufacturer TEXT NOT NULL DEFAULT '', marking TEXT NOT NULL DEFAULT '', category_id TEXT REFERENCES categories(id) ON DELETE SET NULL, package_type TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', specs_json TEXT NOT NULL DEFAULT '{}', tags_json TEXT NOT NULL DEFAULT '[]', quantity INTEGER, quantity_unit TEXT NOT NULL DEFAULT '个', stock_note TEXT NOT NULL DEFAULT '', min_stock INTEGER, location TEXT NOT NULL DEFAULT '', remark TEXT NOT NULL DEFAULT '', needs_datasheet INTEGER NOT NULL DEFAULT 1, needs_verification INTEGER NOT NULL DEFAULT 0, recorded_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT);
+      CREATE TABLE datasheets (id TEXT PRIMARY KEY, component_id TEXT NOT NULL REFERENCES components(id) ON DELETE CASCADE, title TEXT NOT NULL, doc_type TEXT NOT NULL DEFAULT 'datasheet', version TEXT NOT NULL DEFAULT '', is_primary INTEGER NOT NULL DEFAULT 0, source_url TEXT, source_domain TEXT, source_tier TEXT NOT NULL DEFAULT 'manual_upload', sha256 TEXT NOT NULL, file_name TEXT NOT NULL, file_size INTEGER NOT NULL, page_count INTEGER, collected_by TEXT NOT NULL DEFAULT 'admin', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT);
+      CREATE TABLE datasheet_notes (id TEXT PRIMARY KEY, datasheet_id TEXT NOT NULL REFERENCES datasheets(id) ON DELETE CASCADE, page_number INTEGER, title TEXT NOT NULL, content TEXT NOT NULL DEFAULT '', color TEXT NOT NULL DEFAULT 'blue', created_by TEXT NOT NULL DEFAULT 'admin', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE component_images (id TEXT PRIMARY KEY, component_id TEXT NOT NULL REFERENCES components(id) ON DELETE CASCADE, kind TEXT NOT NULL DEFAULT 'photo', caption TEXT NOT NULL DEFAULT '', sha256 TEXT NOT NULL, mime_type TEXT NOT NULL, file_name TEXT NOT NULL, file_size INTEGER NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, uploaded_by TEXT NOT NULL DEFAULT 'admin', created_at TEXT NOT NULL);
+      CREATE TABLE stock_transactions (id TEXT PRIMARY KEY, component_id TEXT NOT NULL REFERENCES components(id) ON DELETE CASCADE, change_type TEXT NOT NULL, delta INTEGER, before_quantity INTEGER, after_quantity INTEGER, before_stock_note TEXT NOT NULL DEFAULT '', after_stock_note TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', actor_type TEXT NOT NULL, actor_name TEXT NOT NULL, created_at TEXT NOT NULL);
+      CREATE TABLE official_domains (id TEXT PRIMARY KEY, domain TEXT NOT NULL UNIQUE, label TEXT NOT NULL, tier TEXT NOT NULL, created_at TEXT NOT NULL);
+      CREATE TABLE audit_logs (id TEXT PRIMARY KEY, actor_type TEXT NOT NULL, actor_name TEXT NOT NULL, action TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, entity_label TEXT NOT NULL, summary TEXT NOT NULL, before_snapshot_json TEXT, after_snapshot_json TEXT, reversible INTEGER NOT NULL DEFAULT 0, rolled_back_at TEXT, created_at TEXT NOT NULL);
+    `);
+
+    rawDb.prepare('INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)').run(
+      'admin_password_hash',
+      hashPasswordSync('legacy-pass-123'),
+      now,
+    );
+    rawDb.prepare('INSERT INTO admin_sessions (id, token_hash, expires_at, created_at) VALUES (?, ?, ?, ?)').run(
+      'sess-legacy-1',
+      sha256Hex(legacySessionRaw),
+      future,
+      now,
+    );
+    rawDb.prepare('INSERT INTO api_tokens (id, name, token_prefix, token_hash, permission, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(
+      'tok-legacy-1',
+      'Legacy-Agent',
+      'pv_legacy_',
+      sha256Hex(legacyApiTokenRaw),
+      'read_write',
+      now,
+    );
+    rawDb.prepare('INSERT INTO categories (id, name, parent_id, default_needs_datasheet, spec_template_json, sort_order, created_at, updated_at) VALUES (?, ?, NULL, 1, ?, 1, ?, ?)').run(
+      'cat-ic',
+      '电子芯片 / IC',
+      '[]',
+      now,
+      now,
+    );
+    rawDb.prepare('INSERT INTO categories (id, name, parent_id, default_needs_datasheet, spec_template_json, sort_order, created_at, updated_at) VALUES (?, ?, ?, 1, ?, 2, ?, ?)').run(
+      'cat-mcu',
+      '单片机 / MCU',
+      'cat-ic',
+      '["内核"]',
+      now,
+      now,
+    );
+    rawDb.prepare('INSERT INTO components (id, name, part_number, manufacturer, category_id, quantity, recorded_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'comp-legacy-1',
+      '单片机',
+      'CH32V203C8T6',
+      'WCH',
+      'cat-mcu',
+      5,
+      '2026-01-01',
+      now,
+      now,
+    );
+    rawDb.prepare('INSERT INTO datasheets (id, component_id, title, is_primary, sha256, file_name, file_size, page_count, created_at, updated_at) VALUES (?, ?, ?, 1, ?, ?, ?, 2, ?, ?)').run(
+      'ds-legacy-1',
+      'comp-legacy-1',
+      'CH32V203DS0',
+      realPdfSha,
+      'CH32V203DS0.pdf',
+      pdfBuf.length,
+      now,
+      now,
+    );
+    rawDb.prepare('INSERT INTO datasheet_notes (id, datasheet_id, page_number, title, content, color, created_by, created_at, updated_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?)').run(
+      'note-legacy-1',
+      'ds-legacy-1',
+      '引脚定义',
+      'LQFP-48',
+      'blue',
+      'admin',
+      now,
+      now,
+    );
+    rawDb.prepare('INSERT INTO component_images (id, component_id, kind, caption, sha256, mime_type, file_name, file_size, sort_order, uploaded_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)').run(
+      'img-legacy-1',
+      'comp-legacy-1',
+      'photo',
+      '旧库实物照',
+      realImgSha,
+      'image/png',
+      'legacy.png',
+      TINY_PNG.length,
+      'admin',
+      now,
+    );
+    rawDb.prepare('INSERT INTO stock_transactions (id, component_id, change_type, delta, before_quantity, after_quantity, reason, actor_type, actor_name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'tx-legacy-1',
+      'comp-legacy-1',
+      'in',
+      5,
+      0,
+      5,
+      '旧库入库',
+      'admin',
+      '管理员',
+      now,
+    );
+    rawDb.prepare('INSERT INTO official_domains (id, domain, label, tier, created_at) VALUES (?, ?, ?, ?, ?)').run(
+      'dom-legacy-1',
+      'wch.cn',
+      '沁恒微电子',
+      'official',
+      now,
+    );
+    rawDb.prepare('INSERT INTO audit_logs (id, actor_type, actor_name, action, entity_type, entity_id, entity_label, summary, reversible, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)').run(
+      'log-legacy-1',
+      'admin',
+      '管理员',
+      'component.create',
+      'component',
+      'comp-legacy-1',
+      'CH32V203C8T6',
+      '旧库创建记录',
+      now,
+    );
+    rawDb.close();
+
+    // Boot v2 app on top of v1 database -> should auto-migrate losslessly!
+    const instance = createApp({ dataDir: tmpDir, cookieSecure: 'false' });
+    const server = instance.app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve, reject) => {
+      server.once('listening', () => resolve());
+      server.once('error', reject);
+    });
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      assert.deepEqual(instance.db.all('PRAGMA foreign_key_check'), []);
+
+      // Legacy session cookie still valid as super-admin `admin`
+      const statusRes = await fetch(`${baseUrl}/api/v1/auth/status`, {
+        headers: { cookie: `pv_session=${legacySessionRaw}` },
+      });
+      const statusJson = (await statusRes.json()) as {
+        initialized: boolean;
+        authenticated: boolean;
+        actor: { username: string; role: string };
+      };
+      assert.equal(statusJson.initialized, true);
+      assert.equal(statusJson.authenticated, true);
+      assert.equal(statusJson.actor.username, 'admin');
+      assert.equal(statusJson.actor.role, 'admin');
+
+      // Legacy password login works
+      const loginRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: 'legacy-pass-123' }),
+      });
+      assert.equal(loginRes.status, 200);
+
+      // Legacy API token still works for component detail, PDF/image files, domains, and audit logs
+      const compRes = await fetch(`${baseUrl}/api/v1/components/comp-legacy-1`, {
+        headers: { Authorization: `Bearer ${legacyApiTokenRaw}` },
+      });
+      assert.equal(compRes.status, 200);
+      const compData = (await compRes.json()) as {
+        partNumber: string;
+        datasheets: Array<{ id: string }>;
+        images: Array<{ id: string }>;
+        recentTransactions: Array<{ id: string }>;
+      };
+      assert.equal(compData.partNumber, 'CH32V203C8T6');
+      assert.equal(compData.datasheets[0].id, 'ds-legacy-1');
+      assert.equal(compData.images[0].id, 'img-legacy-1');
+      assert.equal(compData.recentTransactions[0].id, 'tx-legacy-1');
+
+      const dsFile = await fetch(`${baseUrl}/api/v1/datasheets/ds-legacy-1/file`, {
+        headers: { Authorization: `Bearer ${legacyApiTokenRaw}` },
+      });
+      assert.equal(dsFile.status, 200);
+
+      const imgFile = await fetch(`${baseUrl}/api/v1/images/img-legacy-1/file`, {
+        headers: { Authorization: `Bearer ${legacyApiTokenRaw}` },
+      });
+      assert.equal(imgFile.status, 200);
+
+      // Legacy actor_type='admin' logs remain visible under web-user filter (`actorType=user`)
+      const auditRes = await fetch(`${baseUrl}/api/v1/audit?actorType=user`, {
+        headers: { cookie: `pv_session=${legacySessionRaw}` },
+      });
+      const auditData = (await auditRes.json()) as { items: Array<{ id: string }> };
+      assert.ok(auditData.items.some((a) => a.id === 'log-legacy-1'));
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      instance.close();
+    }
+
+    // Second boot on already-migrated DB is idempotent
+    const instance2 = createApp({ dataDir: tmpDir, cookieSecure: 'false' });
+    try {
+      assert.equal(instance2.services.auth.listUsers().length, 1);
+      assert.equal(instance2.services.components.getSummary('user-admin').totalComponents, 1);
+    } finally {
+      instance2.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  // ---- Part 2: Full Multi-User Isolation (Web, Files, Trash, Audit, Excel, MCP, Invites, Disable, Delete & Shared Blobs) ----
+  {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'partvault-multi-user-'));
+    const instance = createApp({ dataDir: tmpDir, cookieSecure: 'false' });
+    const server = instance.app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve, reject) => {
+      server.once('listening', () => resolve());
+      server.once('error', reject);
+    });
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    async function callApi(
+      pathname: string,
+      opts: { method?: string; body?: unknown; cookie?: string; token?: string } = {},
+    ) {
+      const headers: Record<string, string> = {};
+      if (opts.cookie) headers.cookie = opts.cookie;
+      if (opts.token) headers.Authorization = `Bearer ${opts.token}`;
+      let body: BodyInit | undefined;
+      if (opts.body instanceof FormData) {
+        body = opts.body;
+      } else if (opts.body !== undefined) {
+        headers['content-type'] = 'application/json';
+        body = JSON.stringify(opts.body);
+      }
+      const res = await fetch(`${baseUrl}${pathname}`, { method: opts.method ?? 'GET', headers, body });
+      const ct = res.headers.get('content-type') || '';
+      const data = ct.includes('application/json') ? await res.json() : await res.arrayBuffer();
+      return { status: res.status, headers: res.headers, data };
+    }
+
+    async function callMcp(token: string, name: string, args: Record<string, unknown> = {}) {
+      const res = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: Math.floor(Math.random() * 100000),
+          method: 'tools/call',
+          params: { name, arguments: args },
+        }),
+      });
+      const text = await res.text();
+      if (res.status !== 200) {
+        return { status: res.status, isError: true, text, parsed: null };
+      }
+      let payload: { result: { isError?: boolean; content: Array<{ text: string }> } };
+      if (res.headers.get('content-type')?.includes('text/event-stream')) {
+        const lines = text
+          .split('\n')
+          .filter((l) => l.startsWith('data:'))
+          .map((l) => l.slice(5).trim())
+          .filter(Boolean);
+        payload = JSON.parse(lines[lines.length - 1]);
+      } else {
+        payload = JSON.parse(text);
+      }
+      const rawText = payload.result.content[0]?.text ?? '';
+      return {
+        status: res.status,
+        isError: Boolean(payload.result.isError),
+        text: rawText,
+        parsed: payload.result.isError ? null : (() => { try { return JSON.parse(rawText); } catch { return rawText; } })(),
+      };
+    }
+
+    try {
+      // 1. Setup super-admin
+      const setup = await callApi('/api/v1/auth/setup', {
+        method: 'POST',
+        body: { username: 'admin', displayName: '超级管理员', password: 'admin-password-1' },
+      });
+      assert.equal(setup.status, 200);
+      const adminCookie = setup.headers.get('set-cookie')!.split(';')[0];
+      const adminUserId = (setup.data as { user: { id: string } }).user.id;
+
+      // 2. Admin directly creates Alice
+      const aliceCreate = await callApi('/api/v1/users', {
+        method: 'POST',
+        cookie: adminCookie,
+        body: { username: 'alice', displayName: '爱丽丝', password: 'alice-password-1', role: 'user' },
+      });
+      assert.equal(aliceCreate.status, 201);
+      const aliceLogin = await callApi('/api/v1/auth/login', {
+        method: 'POST',
+        body: { username: 'alice', password: 'alice-password-1' },
+      });
+      assert.equal(aliceLogin.status, 200);
+      const aliceCookie = aliceLogin.headers.get('set-cookie')!.split(';')[0];
+
+      // Regular user CANNOT access admin user/invite management routes
+      assert.equal((await callApi('/api/v1/users', { cookie: aliceCookie })).status, 403);
+      assert.equal((await callApi('/api/v1/invites', { cookie: aliceCookie })).status, 403);
+      assert.equal(
+        (await callApi('/api/v1/users', { method: 'POST', cookie: aliceCookie, body: { username: 'evil', password: 'password123' } })).status,
+        403,
+      );
+
+      // 3. Atomic single-use invite code race test (two concurrent registrations -> only 1 succeeds!)
+      const invRes = await callApi('/api/v1/invites', {
+        method: 'POST',
+        cookie: adminCookie,
+        body: { note: '单次测试码', maxUses: 1, expiresInDays: 7 },
+      });
+      assert.equal(invRes.status, 201);
+      const singleCode = (invRes.data as { plainCode: string }).plainCode;
+      assert.ok(singleCode.startsWith('pvi_'));
+
+      const [reg1, reg2] = await Promise.all([
+        callApi('/api/v1/auth/register', {
+          method: 'POST',
+          body: { inviteCode: singleCode, username: 'bob', displayName: '鲍勃', password: 'bob-password-1' },
+        }),
+        callApi('/api/v1/auth/register', {
+          method: 'POST',
+          body: { inviteCode: singleCode, username: 'bob_race', displayName: '并发竞态', password: 'bob-password-2' },
+        }),
+      ]);
+      assert.deepEqual([reg1.status, reg2.status].sort((a, b) => a - b), [201, 400]);
+      const bobReg = reg1.status === 201 ? reg1 : reg2;
+      const bobCookie = bobReg.headers.get('set-cookie')!.split(';')[0];
+      const bobUserId = (bobReg.data as { user: { id: string } }).user.id;
+
+      // Revoked invite code is rejected
+      const revInvRes = await callApi('/api/v1/invites', {
+        method: 'POST',
+        cookie: adminCookie,
+        body: { note: '待吊销', maxUses: 5 },
+      });
+      const revInvId = (revInvRes.data as { invite: { id: string } }).invite.id;
+      const revInvCode = (revInvRes.data as { plainCode: string }).plainCode;
+      assert.equal((await callApi(`/api/v1/invites/${revInvId}`, { method: 'DELETE', cookie: adminCookie })).status, 200);
+      assert.equal(
+        (await callApi('/api/v1/auth/register', {
+          method: 'POST',
+          body: { inviteCode: revInvCode, username: 'charlie', password: 'charlie-password' },
+        })).status,
+        400,
+      );
+
+      // 4. Verify each user got their own seeded categories & domains
+      const adminCats = (await callApi('/api/v1/categories', { cookie: adminCookie })).data as { items: Array<{ id: string }> };
+      const aliceCats = (await callApi('/api/v1/categories', { cookie: aliceCookie })).data as { items: Array<{ id: string }> };
+      const bobCats = (await callApi('/api/v1/categories', { cookie: bobCookie })).data as { items: Array<{ id: string }> };
+      assert.ok(adminCats.items.length >= 15);
+      assert.equal(aliceCats.items.length, adminCats.items.length);
+      assert.equal(bobCats.items.length, adminCats.items.length);
+      assert.notEqual(aliceCats.items[0].id, bobCats.items[0].id);
+
+      // Create user-owned MCP tokens for Admin, Alice, Bob
+      const adminToken = ((await callApi('/api/v1/auth/tokens', {
+        method: 'POST',
+        cookie: adminCookie,
+        body: { name: 'Admin-MCP', permission: 'read_write' },
+      })).data as { plainToken: string }).plainToken;
+
+      const aliceTokCreate = await callApi('/api/v1/auth/tokens', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: { name: 'Alice-MCP', permission: 'read_write' },
+      });
+      assert.equal(aliceTokCreate.status, 201);
+      const aliceToken = (aliceTokCreate.data as { plainToken: string }).plainToken;
+      const aliceTokenId = (aliceTokCreate.data as { token: { id: string } }).token.id;
+
+      const bobTokCreate = await callApi('/api/v1/auth/tokens', {
+        method: 'POST',
+        cookie: bobCookie,
+        body: { name: 'Bob-MCP', permission: 'read_write' },
+      });
+      assert.equal(bobTokCreate.status, 201);
+      const bobToken = (bobTokCreate.data as { plainToken: string }).plainToken;
+
+      // Agent token cannot call webOnly endpoints (trash, tokens, domains, excel, rollback)
+      assert.equal((await callApi('/api/v1/trash', { token: aliceToken })).status, 403);
+      assert.equal((await callApi('/api/v1/auth/tokens', { token: aliceToken })).status, 403);
+
+      // 5. Populate isolated components, shared & exclusive PDFs/PNGs, notes, domains, custom categories
+      const sharedPdf = makeMinimalPdf(2);
+      const bobExclusivePdf = makeMinimalPdf(5);
+      const bobExclusivePng = Buffer.concat([TINY_PNG, Buffer.from('bob-only-trailing-comment')]);
+
+      // Admin's own component
+      const adminComp = (await callApi('/api/v1/components', {
+        method: 'POST',
+        cookie: adminCookie,
+        body: { name: '管理员芯片', partNumber: 'ADMIN-MCU-1', quantity: 10 },
+      })).data as { id: string };
+
+      // Alice's component + shared PDF + shared PNG + note
+      const aliceComp = (await callApi('/api/v1/components', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: { name: '爱丽丝芯片', partNumber: 'ALICE-STM32', quantity: 20 },
+      })).data as { id: string };
+
+      const alicePdfFd = new FormData();
+      alicePdfFd.append('file', new Blob([new Uint8Array(sharedPdf)], { type: 'application/pdf' }), 'shared.pdf');
+      alicePdfFd.append('title', '共享手册');
+      const aliceDs = (await callApi(`/api/v1/components/${aliceComp.id}/datasheets/upload`, {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: alicePdfFd,
+      })).data as { id: string };
+
+      const aliceImgFd = new FormData();
+      aliceImgFd.append('file', new Blob([new Uint8Array(TINY_PNG)], { type: 'image/png' }), 'shared.png');
+      const aliceImg = (await callApi(`/api/v1/components/${aliceComp.id}/images`, {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: aliceImgFd,
+      })).data as { id: string };
+
+      const aliceNote = (await callApi(`/api/v1/datasheets/${aliceDs.id}/notes`, {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: { pageNumber: 1, title: 'Alice私有书签' },
+      })).data as { id: string };
+
+      // Bob's custom category, component + BOTH shared PDF/PNG AND exclusive PDF/PNG + note + trashed component
+      const bobCustomCat = (await callApi('/api/v1/categories', {
+        method: 'POST',
+        cookie: bobCookie,
+        body: { name: 'Bob专属分类' },
+      })).data as { id: string };
+
+      const bobComp = (await callApi('/api/v1/components', {
+        method: 'POST',
+        cookie: bobCookie,
+        body: { name: '鲍勃芯片', partNumber: 'BOB-ESP32', categoryId: bobCustomCat.id, quantity: 30 },
+      })).data as { id: string };
+
+      const bobSharedPdfFd = new FormData();
+      bobSharedPdfFd.append('file', new Blob([new Uint8Array(sharedPdf)], { type: 'application/pdf' }), 'shared.pdf');
+      const bobSharedDs = (await callApi(`/api/v1/components/${bobComp.id}/datasheets/upload`, {
+        method: 'POST',
+        cookie: bobCookie,
+        body: bobSharedPdfFd,
+      })).data as { id: string };
+
+      const bobExclPdfFd = new FormData();
+      bobExclPdfFd.append('file', new Blob([new Uint8Array(bobExclusivePdf)], { type: 'application/pdf' }), 'bob-only.pdf');
+      await callApi(`/api/v1/components/${bobComp.id}/datasheets/upload`, {
+        method: 'POST',
+        cookie: bobCookie,
+        body: bobExclPdfFd,
+      });
+
+      const bobSharedImgFd = new FormData();
+      bobSharedImgFd.append('file', new Blob([new Uint8Array(TINY_PNG)], { type: 'image/png' }), 'shared.png');
+      const bobImg = (await callApi(`/api/v1/components/${bobComp.id}/images`, {
+        method: 'POST',
+        cookie: bobCookie,
+        body: bobSharedImgFd,
+      })).data as { id: string };
+
+      const bobExclImgFd = new FormData();
+      bobExclImgFd.append('file', new Blob([new Uint8Array(bobExclusivePng)], { type: 'image/png' }), 'bob-only.png');
+      await callApi(`/api/v1/components/${bobComp.id}/images`, {
+        method: 'POST',
+        cookie: bobCookie,
+        body: bobExclImgFd,
+      });
+
+      const bobNote = (await callApi(`/api/v1/datasheets/${bobSharedDs.id}/notes`, {
+        method: 'POST',
+        cookie: bobCookie,
+        body: { pageNumber: 2, title: 'Bob私有书签' },
+      })).data as { id: string };
+
+      const bobTrashComp = (await callApi('/api/v1/components', {
+        method: 'POST',
+        cookie: bobCookie,
+        body: { name: '鲍勃待删', partNumber: 'BOB-TRASH' },
+      })).data as { id: string };
+      await callApi(`/api/v1/components/${bobTrashComp.id}`, { method: 'DELETE', cookie: bobCookie });
+
+      // Disk currently has 2 PDFs (shared + bobExclusive) and 2 PNGs (shared + bobExclusive)
+      assert.equal(fs.readdirSync(instance.config.datasheetsDir).length, 2);
+      assert.equal(fs.readdirSync(instance.config.imagesDir).length, 2);
+
+      // 6. Strict Web REST & File & Audit & Trash isolation (including Admin privacy!)
+      const adminList = (await callApi('/api/v1/components', { cookie: adminCookie })).data as { total: number; items: Array<{ id: string }> };
+      assert.equal(adminList.total, 1);
+      assert.equal(adminList.items[0].id, adminComp.id);
+      assert.equal((await callApi(`/api/v1/components/${aliceComp.id}`, { cookie: adminCookie })).status, 404);
+      assert.equal((await callApi(`/api/v1/datasheets/${aliceDs.id}/file`, { cookie: adminCookie })).status, 404);
+      assert.equal((await callApi(`/api/v1/images/${aliceImg.id}/file`, { cookie: adminCookie })).status, 404);
+
+      const aliceList = (await callApi('/api/v1/components', { cookie: aliceCookie })).data as { total: number; items: Array<{ id: string }> };
+      assert.equal(aliceList.total, 1);
+      assert.equal(aliceList.items[0].id, aliceComp.id);
+
+      assert.equal((await callApi(`/api/v1/components/${bobComp.id}`, { cookie: aliceCookie })).status, 404);
+      assert.equal((await callApi(`/api/v1/components/${bobComp.id}`, { method: 'PATCH', cookie: aliceCookie, body: { remark: 'hack' } })).status, 404);
+      assert.equal((await callApi(`/api/v1/components/${bobComp.id}/stock`, { method: 'POST', cookie: aliceCookie, body: { changeType: 'out', amount: 1 } })).status, 400);
+      assert.equal((await callApi(`/api/v1/components/${bobComp.id}`, { method: 'DELETE', cookie: aliceCookie })).status, 404);
+      assert.equal((await callApi('/api/v1/components', { method: 'POST', cookie: aliceCookie, body: { name: 'X', partNumber: 'Y', categoryId: bobCustomCat.id } })).status, 400);
+      assert.equal((await callApi(`/api/v1/datasheets/${bobSharedDs.id}/file`, { cookie: aliceCookie })).status, 404);
+      assert.equal((await callApi(`/api/v1/images/${bobImg.id}/file`, { cookie: aliceCookie })).status, 404);
+      assert.equal(((await callApi(`/api/v1/datasheets/${bobSharedDs.id}/notes`, { cookie: aliceCookie })).data as { items: unknown[] }).items.length, 0);
+      assert.equal((await callApi(`/api/v1/datasheets/notes/${bobNote.id}`, { method: 'PATCH', cookie: aliceCookie, body: { title: 'hijack' } })).status, 404);
+      assert.equal((await callApi(`/api/v1/datasheets/notes/${bobNote.id}`, { method: 'DELETE', cookie: aliceCookie })).status, 404);
+      assert.equal((await callApi(`/api/v1/trash/components/${bobTrashComp.id}/restore`, { method: 'POST', cookie: aliceCookie })).status, 404);
+      assert.equal((await callApi(`/api/v1/trash/components/${bobTrashComp.id}`, { method: 'DELETE', cookie: aliceCookie })).status, 404);
+      assert.equal((await callApi(`/api/v1/auth/tokens/${aliceTokenId}`, { method: 'DELETE', cookie: bobCookie })).status, 404);
+
+      const bobAudits = (await callApi('/api/v1/audit', { cookie: bobCookie })).data as { items: Array<{ id: string; reversible: boolean }> };
+      const bobReversibleLog = bobAudits.items.find((l) => l.reversible)!;
+      assert.ok(bobReversibleLog);
+      assert.equal((await callApi(`/api/v1/audit/${bobReversibleLog.id}/rollback`, { method: 'POST', cookie: aliceCookie })).status, 400);
+
+      // Regular user CAN import Excel into their own account (mapping via seed_key) without affecting Bob
+      const xlsxBuf = await makeSampleWorkbookXlsx();
+      const aliceXlsxFd = new FormData();
+      aliceXlsxFd.append('file', new Blob([new Uint8Array(xlsxBuf)]), 'alice.xlsx');
+      aliceXlsxFd.append('skipDuplicates', 'true');
+      const aliceImport = await callApi('/api/v1/settings/excel-import/commit', {
+        method: 'POST',
+        cookie: aliceCookie,
+        body: aliceXlsxFd,
+      });
+      assert.equal(aliceImport.status, 200);
+      assert.equal((aliceImport.data as { imported: number }).imported, 7);
+      assert.equal(((await callApi('/api/v1/components', { cookie: bobCookie })).data as { total: number }).total, 1);
+
+      // 7. Strict MCP isolation across Admin, Alice, and Bob
+      const mcpAdminSummary = await callMcp(adminToken, 'get_inventory_summary');
+      assert.equal(mcpAdminSummary.isError, false);
+      assert.equal((mcpAdminSummary.parsed as { totalComponents: number }).totalComponents, 1);
+
+      const mcpBobSearch = await callMcp(bobToken, 'search_components', { q: 'ALICE' });
+      assert.equal(mcpBobSearch.isError, false);
+      assert.equal((mcpBobSearch.parsed as { total: number }).total, 0);
+
+      const mcpBobOwn = await callMcp(bobToken, 'search_components', { q: 'BOB-ESP32' });
+      assert.equal((mcpBobOwn.parsed as { total: number }).total, 1);
+
+      assert.equal((await callMcp(aliceToken, 'get_component', { componentId: bobComp.id })).isError, true);
+      assert.equal((await callMcp(aliceToken, 'update_component', { componentId: bobComp.id, remark: 'mcp-hijack' })).isError, true);
+      assert.equal((await callMcp(aliceToken, 'adjust_stock', { componentId: bobComp.id, changeType: 'out', amount: 1 })).isError, true);
+      assert.equal((await callMcp(aliceToken, 'delete_component', { componentId: bobComp.id })).isError, true);
+      assert.equal((await callMcp(aliceToken, 'update_datasheet', { datasheetId: bobSharedDs.id, title: 'hijack' })).isError, true);
+      assert.equal((await callMcp(aliceToken, 'delete_datasheet', { datasheetId: bobSharedDs.id })).isError, true);
+      assert.equal((await callMcp(aliceToken, 'add_datasheet_note', { datasheetId: bobSharedDs.id, title: 'hijack' })).isError, true);
+      assert.equal((await callMcp(aliceToken, 'update_datasheet_note', { noteId: bobNote.id, title: 'hijack' })).isError, true);
+      assert.equal((await callMcp(aliceToken, 'delete_datasheet_note', { noteId: bobNote.id })).isError, true);
+      const mcpCrossNotes = await callMcp(aliceToken, 'list_datasheet_notes', { datasheetId: bobSharedDs.id });
+      assert.equal((mcpCrossNotes.parsed as { items: unknown[] }).items.length, 0);
+
+      // Verify Bob's component stock & remark remain completely intact
+      const bobCompCheck = (await callApi(`/api/v1/components/${bobComp.id}`, { cookie: bobCookie })).data as { quantity: number; remark: string };
+      assert.equal(bobCompCheck.quantity, 30);
+      assert.equal(bobCompCheck.remark, '');
+      assert.equal(
+        ((await callApi(`/api/v1/datasheets/${aliceDs.id}/notes`, { cookie: aliceCookie })).data as { items: Array<{ id: string }> }).items[0].id,
+        aliceNote.id,
+      );
+
+      // 8. Disabling Bob immediately invalidates BOTH web session AND MCP Bearer token
+      const disableBob = await callApi(`/api/v1/users/${bobUserId}`, {
+        method: 'PATCH',
+        cookie: adminCookie,
+        body: { disabled: true },
+      });
+      assert.equal(disableBob.status, 200);
+      assert.equal((await callApi('/api/v1/components', { cookie: bobCookie })).status, 401);
+      assert.equal((await callApi('/api/v1/components', { token: bobToken })).status, 401);
+      assert.equal((await callMcp(bobToken, 'get_inventory_summary')).status, 401);
+
+      const bobLoginDisabled = await callApi('/api/v1/auth/login', {
+        method: 'POST',
+        body: { username: (bobReg.data as { user: { username: string } }).user.username, password: reg1.status === 201 ? 'bob-password-1' : 'bob-password-2' },
+      });
+      assert.equal(bobLoginDisabled.status, 403);
+
+      // Admin self-protection & last-admin protection (including blocking password reset without currentPassword on self)
+      assert.equal((await callApi(`/api/v1/users/${adminUserId}`, { method: 'PATCH', cookie: adminCookie, body: { disabled: true } })).status, 400);
+      assert.equal((await callApi(`/api/v1/users/${adminUserId}`, { method: 'PATCH', cookie: adminCookie, body: { role: 'user' } })).status, 400);
+      assert.equal((await callApi(`/api/v1/users/${adminUserId}/reset-password`, { method: 'POST', cookie: adminCookie, body: { newPassword: 'bypass-attempt-123' } })).status, 400);
+      assert.equal((await callApi(`/api/v1/users/${adminUserId}`, { method: 'DELETE', cookie: adminCookie })).status, 400);
+
+      // 9. Deleting Bob cleans Bob's exclusive blobs while preserving shared blobs still referenced by Alice!
+      const delBob = await callApi(`/api/v1/users/${bobUserId}`, { method: 'DELETE', cookie: adminCookie });
+      assert.equal(delBob.status, 200);
+
+      assert.equal(fs.readdirSync(instance.config.datasheetsDir).length, 1);
+      assert.equal(fs.readdirSync(instance.config.imagesDir).length, 1);
+
+      const alicePdfFile = await callApi(`/api/v1/datasheets/${aliceDs.id}/file`, { cookie: aliceCookie });
+      assert.equal(alicePdfFile.status, 200);
+      assert.equal(alicePdfFile.headers.get('cache-control'), 'private, no-cache');
+      assert.match(alicePdfFile.headers.get('vary') || '', /Cookie/i);
+
+      const aliceImgFile = await callApi(`/api/v1/images/${aliceImg.id}/file`, { cookie: aliceCookie });
+      assert.equal(aliceImgFile.status, 200);
+      assert.equal(aliceImgFile.headers.get('cache-control'), 'private, no-cache');
+      assert.match(aliceImgFile.headers.get('vary') || '', /Cookie/i);
+
+      assert.deepEqual(instance.db.all('PRAGMA foreign_key_check'), []);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      instance.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+});
+
+test('Review-Fix Regressions: multi-account rate-limit isolation/anti-bypass and atomic v1->v2 FK rollback', async () => {
+  // 1. Multi-account login rate-limit: logging into another account must NOT reset target account failure backoff or per-IP sliding window
+  {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'partvault-rl-multi-'));
+    const instance = createApp({ dataDir: tmpDir, cookieSecure: 'false' });
+    const server = instance.app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve, reject) => {
+      server.once('listening', () => resolve());
+      server.once('error', reject);
+    });
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      const setup = await fetch(`${baseUrl}/api/v1/auth/setup`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: 'admin-strong-password' }),
+      });
+      assert.equal(setup.status, 200);
+      const adminCookie = setup.headers.get('set-cookie')!.split(';')[0];
+
+      const createAlice = await fetch(`${baseUrl}/api/v1/users`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', cookie: adminCookie },
+        body: JSON.stringify({ username: 'alice', password: 'alice-password-123', role: 'user' }),
+      });
+      assert.equal(createAlice.status, 201);
+
+      // 4 failed attempts against admin
+      for (let i = 0; i < 4; i += 1) {
+        const res = await fetch(`${baseUrl}/api/v1/auth/login`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: `guess-${i}` }),
+        });
+        assert.equal(res.status, 401);
+      }
+
+      // Attacker logs in as their own account `alice` -> must NOT clear admin's 4 failures!
+      const aliceOk1 = await fetch(`${baseUrl}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'alice', password: 'alice-password-123' }),
+      });
+      assert.equal(aliceOk1.status, 200);
+
+      // 5th failed attempt against admin triggers lockout
+      const adminFail5 = await fetch(`${baseUrl}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: 'guess-5' }),
+      });
+      assert.equal(adminFail5.status, 401);
+
+      // Even with correct password, admin is now locked out (429)
+      const adminLocked = await fetch(`${baseUrl}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: 'admin-strong-password' }),
+      });
+      assert.equal(adminLocked.status, 429);
+
+      // Meanwhile, `alice` on same IP is NOT collateral-locked by admin's failures
+      const aliceOk2 = await fetch(`${baseUrl}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'alice', password: 'alice-password-123' }),
+      });
+      assert.equal(aliceOk2.status, 200);
+
+      // Per-IP sliding window (10 attempts/60s) must still enforce even across successful logins (7 already consumed above)
+      for (let i = 0; i < 3; i += 1) {
+        const ok = await fetch(`${baseUrl}/api/v1/auth/login`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ username: 'alice', password: 'alice-password-123' }),
+        });
+        assert.equal(ok.status, 200);
+      }
+      const ipWindowBlocked = await fetch(`${baseUrl}/api/v1/auth/login`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ username: 'alice', password: 'alice-password-123' }),
+      });
+      assert.equal(ipWindowBlocked.status, 429);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      instance.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  // 2. Corrupted legacy v1 DB with dangling FK must roll back atomically during v1->v2 migration
+  {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'partvault-v1-fk-rollback-'));
+    const dbPath = path.join(tmpDir, 'partvault.db');
+    const now = '2026-01-01T00:00:00.000Z';
+    const rawDb = new DatabaseSync(dbPath);
+    rawDb.exec(`
+      PRAGMA foreign_keys = OFF;
+      CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE admin_sessions (id TEXT PRIMARY KEY, token_hash TEXT NOT NULL UNIQUE, expires_at TEXT NOT NULL, created_at TEXT NOT NULL);
+      CREATE TABLE api_tokens (id TEXT PRIMARY KEY, name TEXT NOT NULL, token_prefix TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, permission TEXT NOT NULL, last_used_at TEXT, revoked_at TEXT, created_at TEXT NOT NULL);
+      CREATE TABLE categories (id TEXT PRIMARY KEY, name TEXT NOT NULL, parent_id TEXT REFERENCES categories(id) ON DELETE SET NULL, default_needs_datasheet INTEGER NOT NULL DEFAULT 1, spec_template_json TEXT NOT NULL DEFAULT '[]', sort_order INTEGER NOT NULL DEFAULT 100, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE components (id TEXT PRIMARY KEY, name TEXT NOT NULL, part_number TEXT NOT NULL, manufacturer TEXT NOT NULL DEFAULT '', marking TEXT NOT NULL DEFAULT '', category_id TEXT REFERENCES categories(id) ON DELETE SET NULL, package_type TEXT NOT NULL DEFAULT '', description TEXT NOT NULL DEFAULT '', specs_json TEXT NOT NULL DEFAULT '{}', tags_json TEXT NOT NULL DEFAULT '[]', quantity INTEGER, quantity_unit TEXT NOT NULL DEFAULT '个', stock_note TEXT NOT NULL DEFAULT '', min_stock INTEGER, location TEXT NOT NULL DEFAULT '', remark TEXT NOT NULL DEFAULT '', needs_datasheet INTEGER NOT NULL DEFAULT 1, needs_verification INTEGER NOT NULL DEFAULT 0, recorded_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT);
+      CREATE TABLE datasheets (id TEXT PRIMARY KEY, component_id TEXT NOT NULL REFERENCES components(id) ON DELETE CASCADE, title TEXT NOT NULL, doc_type TEXT NOT NULL DEFAULT 'datasheet', version TEXT NOT NULL DEFAULT '', is_primary INTEGER NOT NULL DEFAULT 0, source_url TEXT, source_domain TEXT, source_tier TEXT NOT NULL DEFAULT 'manual_upload', sha256 TEXT NOT NULL, file_name TEXT NOT NULL, file_size INTEGER NOT NULL, page_count INTEGER, collected_by TEXT NOT NULL DEFAULT 'admin', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, deleted_at TEXT);
+      CREATE TABLE datasheet_notes (id TEXT PRIMARY KEY, datasheet_id TEXT NOT NULL REFERENCES datasheets(id) ON DELETE CASCADE, page_number INTEGER, title TEXT NOT NULL, content TEXT NOT NULL DEFAULT '', color TEXT NOT NULL DEFAULT 'blue', created_by TEXT NOT NULL DEFAULT 'admin', created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE component_images (id TEXT PRIMARY KEY, component_id TEXT NOT NULL REFERENCES components(id) ON DELETE CASCADE, kind TEXT NOT NULL DEFAULT 'photo', caption TEXT NOT NULL DEFAULT '', sha256 TEXT NOT NULL, mime_type TEXT NOT NULL, file_name TEXT NOT NULL, file_size INTEGER NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0, uploaded_by TEXT NOT NULL DEFAULT 'admin', created_at TEXT NOT NULL);
+      CREATE TABLE stock_transactions (id TEXT PRIMARY KEY, component_id TEXT NOT NULL REFERENCES components(id) ON DELETE CASCADE, change_type TEXT NOT NULL, delta INTEGER, before_quantity INTEGER, after_quantity INTEGER, before_stock_note TEXT NOT NULL DEFAULT '', after_stock_note TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL DEFAULT '', actor_type TEXT NOT NULL, actor_name TEXT NOT NULL, created_at TEXT NOT NULL);
+      CREATE TABLE official_domains (id TEXT PRIMARY KEY, domain TEXT NOT NULL UNIQUE, label TEXT NOT NULL, tier TEXT NOT NULL, created_at TEXT NOT NULL);
+      CREATE TABLE audit_logs (id TEXT PRIMARY KEY, actor_type TEXT NOT NULL, actor_name TEXT NOT NULL, action TEXT NOT NULL, entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, entity_label TEXT NOT NULL, summary TEXT NOT NULL, before_snapshot_json TEXT, after_snapshot_json TEXT, reversible INTEGER NOT NULL DEFAULT 0, rolled_back_at TEXT, created_at TEXT NOT NULL);
+    `);
+    rawDb.prepare('INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)').run(
+      'admin_password_hash',
+      hashPasswordSync('legacy-pass-123'),
+      now,
+    );
+    // Inject an orphan datasheet pointing to a non-existent component
+    rawDb.prepare('INSERT INTO datasheets (id, component_id, title, sha256, file_name, file_size, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'ds-orphan-1',
+      'ghost-component-id',
+      'Orphan DS',
+      'deadbeef',
+      'orphan.pdf',
+      128,
+      now,
+      now,
+    );
+    rawDb.close();
+
+    try {
+      assert.throws(() => createApp({ dataDir: tmpDir, cookieSecure: 'false' }), /数据库迁移外键校验失败/);
+
+      // Verify full atomic rollback: DB must STILL be untouched v1 (no users table, no user_id on components, password preserved)
+      const checkDb = new DatabaseSync(dbPath);
+      try {
+        const usersTable = checkDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='users'").get();
+        assert.equal(usersTable, undefined);
+        const compCols = checkDb.prepare('PRAGMA table_info(components)').all() as Array<{ name: string }>;
+        assert.equal(compCols.some((c) => c.name === 'user_id'), false);
+        const passRow = checkDb.prepare('SELECT value FROM app_settings WHERE key = ?').get('admin_password_hash') as { value: string } | undefined;
+        assert.ok(passRow?.value);
+      } finally {
+        checkDb.close();
+      }
+
+      // Second boot attempt must STILL fail instead of silently bypassing migration
+      assert.throws(() => createApp({ dataDir: tmpDir, cookieSecure: 'false' }), /数据库迁移外键校验失败/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }
 });

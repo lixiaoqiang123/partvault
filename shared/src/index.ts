@@ -12,6 +12,41 @@ export type ImageKind = (typeof IMAGE_KINDS)[number];
 export const TOKEN_PERMISSIONS = ['read', 'read_write'] as const;
 export type TokenPermission = (typeof TOKEN_PERMISSIONS)[number];
 
+export const USER_ROLES = ['admin', 'user'] as const;
+export type UserRole = (typeof USER_ROLES)[number];
+
+export interface AuthActorInfo {
+  type: 'user' | 'agent';
+  userId: string;
+  username: string;
+  role: UserRole;
+  name: string;
+  permission: TokenPermission;
+}
+
+export interface UserAccount {
+  id: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  disabledAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface InviteCode {
+  id: string;
+  codePrefix: string;
+  note: string;
+  maxUses: number;
+  usedCount: number;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  createdBy: string | null;
+  createdByName?: string | null;
+  createdAt: string;
+}
+
 export const NOTE_COLORS = ['blue', 'amber', 'emerald', 'rose', 'slate'] as const;
 export type NoteColor = (typeof NOTE_COLORS)[number];
 
@@ -135,7 +170,7 @@ export interface StockTransaction {
   beforeStockNote: string;
   afterStockNote: string;
   reason: string;
-  actorType: 'admin' | 'agent' | 'system';
+  actorType: 'user' | 'admin' | 'agent' | 'system';
   actorName: string;
   createdAt: string;
 }
@@ -148,10 +183,10 @@ export interface ComponentDetail extends ComponentItem {
 
 export interface AuditLog {
   id: string;
-  actorType: 'admin' | 'agent' | 'system';
+  actorType: 'user' | 'admin' | 'agent' | 'system';
   actorName: string;
   action: string;
-  entityType: 'component' | 'datasheet' | 'datasheet_note' | 'image' | 'category' | 'settings' | 'batch';
+  entityType: 'component' | 'datasheet' | 'datasheet_note' | 'image' | 'category' | 'settings' | 'batch' | 'user' | 'invite';
   entityId: string;
   entityLabel: string;
   summary: string;
@@ -300,4 +335,42 @@ export const officialDomainCreateSchema = z.object({
 export const tokenCreateSchema = z.object({
   name: z.string().trim().min(1, '名称不能为空').max(80),
   permission: z.enum(TOKEN_PERMISSIONS).default('read_write'),
+});
+
+export const usernameSchema = z
+  .string()
+  .trim()
+  .toLowerCase()
+  .min(2, '用户名至少 2 个字符')
+  .max(32, '用户名不能超过 32 个字符')
+  .regex(/^[a-z0-9][a-z0-9._-]*$/, '用户名仅支持小写字母、数字、点、下划线和连字符，且须以字母或数字开头');
+
+export const userCreateSchema = z.object({
+  username: usernameSchema,
+  displayName: z.string().trim().min(1, '显示名称不能为空').max(60).optional(),
+  password: z.string().min(6, '密码长度至少为 6 位').max(200, '密码长度不能超过 200 位'),
+  role: z.enum(USER_ROLES).optional().default('user'),
+});
+
+export const userUpdateSchema = z.object({
+  displayName: z.string().trim().min(1, '显示名称不能为空').max(60).optional(),
+  role: z.enum(USER_ROLES).optional(),
+  disabled: z.boolean().optional(),
+});
+
+export const userResetPasswordSchema = z.object({
+  newPassword: z.string().min(6, '新密码长度至少为 6 位').max(200, '密码长度不能超过 200 位'),
+});
+
+export const inviteCreateSchema = z.object({
+  note: z.string().trim().max(120).optional().default(''),
+  maxUses: z.number().int().min(1, '可用次数至少为 1').max(100, '单次最多 100 次').optional().default(1),
+  expiresInDays: z.number().int().min(1).max(365).nullable().optional().default(7),
+});
+
+export const registerWithInviteSchema = z.object({
+  inviteCode: z.string().trim().min(4, '请输入有效的邀请码').max(100),
+  username: usernameSchema,
+  displayName: z.string().trim().max(60).optional(),
+  password: z.string().min(6, '密码长度至少为 6 位').max(200, '密码长度不能超过 200 位'),
 });

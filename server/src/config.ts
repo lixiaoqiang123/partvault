@@ -11,6 +11,7 @@ export interface AppConfig {
   imagesDir: string;
   webDistDir: string;
   skillFilePath: string;
+  initialAdminUsername: string;
   initialAdminPassword: string;
   cookieSecure: 'auto' | 'true' | 'false';
   trustProxy: boolean | number | string;
@@ -55,6 +56,7 @@ export function loadConfig(overrides: Partial<AppConfig> = {}): AppConfig {
     imagesDir: overrides.imagesDir ?? path.join(dataDir, 'images'),
     webDistDir: overrides.webDistDir ?? path.join(repoRoot, 'web', 'dist'),
     skillFilePath: overrides.skillFilePath ?? path.join(repoRoot, 'SKILL.md'),
+    initialAdminUsername: overrides.initialAdminUsername ?? (process.env.INITIAL_ADMIN_USERNAME ?? 'admin'),
     initialAdminPassword: overrides.initialAdminPassword ?? (process.env.INITIAL_ADMIN_PASSWORD ?? ''),
     cookieSecure,
     trustProxy,

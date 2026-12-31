@@ -130,18 +130,27 @@ const DEFAULT_OFFICIAL_DOMAINS: Array<{ domain: string; label: string; tier: 'of
   { domain: 'tme.eu', label: 'TME', tier: 'distributor' },
 ];
 
-export function seedDefaults(db: AppDatabase): void {
+export function seedUserDefaults(db: AppDatabase, userId: string, useLegacyIds = false): void {
   const now = new Date().toISOString();
-  const catCount = db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM categories')?.cnt ?? 0;
+  const catCount = db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM categories WHERE user_id = ?', userId)?.cnt ?? 0;
   if (catCount === 0) {
     db.transaction(() => {
+      const idMap = new Map<string, string>();
       for (const cat of DEFAULT_CATEGORIES) {
+        const nextId = useLegacyIds ? cat.id : `cat-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+        idMap.set(cat.id, nextId);
+      }
+      for (const cat of DEFAULT_CATEGORIES) {
+        const actualId = idMap.get(cat.id)!;
+        const actualParentId = cat.parentId ? (idMap.get(cat.parentId) ?? null) : null;
         db.run(
-          `INSERT INTO categories (id, name, parent_id, default_needs_datasheet, spec_template_json, sort_order, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO categories (id, user_id, seed_key, name, parent_id, default_needs_datasheet, spec_template_json, sort_order, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          actualId,
+          userId,
           cat.id,
           cat.name,
-          cat.parentId,
+          actualParentId,
           cat.defaultNeedsDatasheet ? 1 : 0,
           JSON.stringify(cat.specTemplate),
           cat.sortOrder,
@@ -152,14 +161,15 @@ export function seedDefaults(db: AppDatabase): void {
     });
   }
 
-  const domCount = db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM official_domains')?.cnt ?? 0;
+  const domCount = db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM official_domains WHERE user_id = ?', userId)?.cnt ?? 0;
   if (domCount === 0) {
     db.transaction(() => {
       for (const dom of DEFAULT_OFFICIAL_DOMAINS) {
         db.run(
-          `INSERT OR IGNORE INTO official_domains (id, domain, label, tier, created_at)
-           VALUES (?, ?, ?, ?, ?)`,
-          `dom-${crypto.randomUUID().slice(0, 8)}`,
+          `INSERT OR IGNORE INTO official_domains (id, user_id, domain, label, tier, created_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          `dom-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`,
+          userId,
           dom.domain.toLowerCase(),
           dom.label,
           dom.tier,
@@ -168,4 +178,8 @@ export function seedDefaults(db: AppDatabase): void {
       }
     });
   }
+}
+
+export function seedDefaults(_db: AppDatabase): void {
+  // Per-user defaults are seeded via seedUserDefaults(db, userId) when each account is created.
 }

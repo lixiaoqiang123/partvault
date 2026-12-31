@@ -57,35 +57,35 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/88 flex flex-col">
+    <div className="fixed inset-0 z-50 bg-[var(--lightbox-bg)] flex flex-col">
       {/* Top Bar */}
-      <div className="h-13 px-4 flex items-center justify-between text-white/90 border-b border-white/10 shrink-0">
+      <div className="h-12 px-4 flex items-center justify-between text-[var(--lightbox-text)] border-b border-[var(--lightbox-border)] shrink-0">
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="text-xs px-2 py-0.5 rounded bg-white/15 shrink-0">
+          <span className="text-xs px-2 py-0.5 rounded border border-[var(--lightbox-border)] text-[var(--lightbox-muted)] shrink-0">
             {IMAGE_KIND_LABELS[current.kind]}
           </span>
           <span className="text-sm font-medium truncate">{current.caption || current.fileName}</span>
           {images.length > 1 && (
-            <span className="font-mono-tech text-xs text-white/60 shrink-0">
+            <span className="font-mono-tech text-xs text-[var(--lightbox-muted)] shrink-0 pv-tabular">
               {index + 1} / {images.length}
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={() => setScale((s) => Math.max(s - 0.25, 0.5))}
-            className="p-1.5 rounded hover:bg-white/15"
+            className="p-1.5 rounded hover:bg-[var(--lightbox-border)]"
             title="缩小"
           >
             <ZoomOut className="w-4 h-4" />
           </button>
-          <span className="font-mono-tech text-xs w-12 text-center">{Math.round(scale * 100)}%</span>
+          <span className="font-mono-tech text-xs w-12 text-center pv-tabular">{Math.round(scale * 100)}%</span>
           <button
             type="button"
             onClick={() => setScale((s) => Math.min(s + 0.25, 4))}
-            className="p-1.5 rounded hover:bg-white/15"
+            className="p-1.5 rounded hover:bg-[var(--lightbox-border)]"
             title="放大"
           >
             <ZoomIn className="w-4 h-4" />
@@ -93,7 +93,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
           <button
             type="button"
             onClick={() => setScale(1)}
-            className="p-1.5 rounded hover:bg-white/15"
+            className="p-1.5 rounded hover:bg-[var(--lightbox-border)]"
             title="还原尺寸"
           >
             <RotateCcw className="w-4 h-4" />
@@ -101,7 +101,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
           <a
             href={api.imageFileUrl(current.id)}
             download={current.fileName}
-            className="p-1.5 rounded hover:bg-white/15"
+            className="p-1.5 rounded hover:bg-[var(--lightbox-border)]"
             title="下载原图"
           >
             <Download className="w-4 h-4" />
@@ -111,7 +111,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
               type="button"
               disabled={deleting}
               onClick={handleDelete}
-              className="p-1.5 rounded hover:bg-red-500/30 text-red-300"
+              className="p-1.5 rounded hover:bg-[var(--danger-soft)] text-[var(--danger)]"
               title="移除图片"
             >
               <Trash2 className="w-4 h-4" />
@@ -120,7 +120,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 ml-1 rounded hover:bg-white/15"
+            className="p-1.5 ml-1 rounded hover:bg-[var(--lightbox-border)]"
             title="关闭 (Esc)"
           >
             <X className="w-5 h-5" />
@@ -145,7 +145,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
           <button
             type="button"
             onClick={() => setIndex((i) => (i - 1 + images.length) % images.length)}
-            className="fixed left-3 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-black/50 text-white hover:bg-black/75 z-10"
+            className="fixed left-3 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-[var(--overlay-scrim)] text-[var(--lightbox-text)] border border-[var(--lightbox-border)] hover:border-[var(--accent)] z-10"
           >
             <ChevronLeft className="w-6 h-6" />
           </button>
@@ -162,7 +162,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
           <button
             type="button"
             onClick={() => setIndex((i) => (i + 1) % images.length)}
-            className="fixed right-3 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-black/50 text-white hover:bg-black/75 z-10"
+            className="fixed right-3 top-1/2 -translate-y-1/2 p-2.5 rounded-full bg-[var(--overlay-scrim)] text-[var(--lightbox-text)] border border-[var(--lightbox-border)] hover:border-[var(--accent)] z-10"
           >
             <ChevronRight className="w-6 h-6" />
           </button>
@@ -170,7 +170,7 @@ export const ImageLightbox: React.FC<ImageLightboxProps> = ({
       </div>
 
       {/* Footer Meta */}
-      <div className="px-4 py-2 text-xs text-white/65 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 shrink-0">
+      <div className="px-4 py-2 text-xs text-[var(--lightbox-muted)] border-t border-[var(--lightbox-border)] flex flex-wrap items-center justify-between gap-2 shrink-0">
         <span>
           上传者：{current.uploadedBy} · {formatDateTime(current.createdAt)} · {formatBytes(current.fileSize)}
         </span>

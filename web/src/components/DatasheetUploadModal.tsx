@@ -70,7 +70,7 @@ export const DatasheetUploadModal: React.FC<DatasheetUploadModalProps> = ({
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={onClose}>
+    <div className="fixed inset-0 z-50 bg-[var(--overlay-scrim)] flex items-center justify-center p-4" onClick={onClose}>
       <div className="pv-card w-full max-w-lg p-5" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-start justify-between gap-2 mb-4">
           <div className="min-w-0">
@@ -86,10 +86,8 @@ export const DatasheetUploadModal: React.FC<DatasheetUploadModalProps> = ({
           <button
             type="button"
             onClick={() => setMode('file')}
-            className={`py-2 px-3 rounded-md text-xs font-medium border flex items-center justify-center gap-1.5 ${
-              mode === 'file'
-                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                : 'border-[var(--border-color)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]'
+            className={`pv-control px-3 flex items-center justify-center gap-1.5 ${
+              mode === 'file' ? 'pv-control-active' : 'text-[var(--text-muted)]'
             }`}
           >
             <FileUp className="w-3.5 h-3.5" /> 上传本地 PDF
@@ -97,10 +95,8 @@ export const DatasheetUploadModal: React.FC<DatasheetUploadModalProps> = ({
           <button
             type="button"
             onClick={() => setMode('url')}
-            className={`py-2 px-3 rounded-md text-xs font-medium border flex items-center justify-center gap-1.5 ${
-              mode === 'url'
-                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                : 'border-[var(--border-color)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]'
+            className={`pv-control px-3 flex items-center justify-center gap-1.5 ${
+              mode === 'url' ? 'pv-control-active' : 'text-[var(--text-muted)]'
             }`}
           >
             <Globe className="w-3.5 h-3.5" /> 从官方链接拉取

@@ -12,10 +12,10 @@ export function createAuditRouter(auth: AuthService, audit: AuditService): Route
     const q = typeof req.query.q === 'string' ? req.query.q : undefined;
     const limit = req.query.limit ? Number(req.query.limit) : undefined;
     const offset = req.query.offset ? Number(req.query.offset) : undefined;
-    res.json(audit.list({ actorType, entityType, entityId, q, limit, offset }));
+    res.json(audit.list(req.actor!.userId, { actorType, entityType, entityId, q, limit, offset }));
   });
 
-  router.post('/:id/rollback', auth.requireAuth({ adminOnly: true }), (req, res) => {
+  router.post('/:id/rollback', auth.requireAuth({ webOnly: true }), (req, res) => {
     try {
       const log = audit.rollback(String(req.params.id), req.actor!);
       res.json({ ok: true, log });

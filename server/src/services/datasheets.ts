@@ -60,8 +60,11 @@ export class DatasheetService {
     private readonly allowUnsafeFetchForTests = false,
   ) {}
 
-  public listOfficialDomains(): OfficialDomain[] {
-    const rows = this.db.all<RawDomainRow>('SELECT * FROM official_domains ORDER BY tier ASC, domain ASC');
+  public listOfficialDomains(userId: string): OfficialDomain[] {
+    const rows = this.db.all<RawDomainRow>(
+      'SELECT * FROM official_domains WHERE user_id = ? ORDER BY tier ASC, domain ASC',
+      userId,
+    );
     return rows.map((r) => ({
       id: r.id,
       domain: r.domain,
@@ -76,12 +79,13 @@ export class DatasheetService {
     if (!normalized || !normalized.includes('.')) {
       throw new Error('请输入有效的域名，例如 ti.com 或 wch.cn');
     }
-    const id = `dom-${crypto.randomUUID().slice(0, 8)}`;
+    const id = `dom-${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const now = new Date().toISOString();
     try {
       this.db.run(
-        'INSERT INTO official_domains (id, domain, label, tier, created_at) VALUES (?, ?, ?, ?, ?)',
+        'INSERT INTO official_domains (id, user_id, domain, label, tier, created_at) VALUES (?, ?, ?, ?, ?, ?)',
         id,
+        actor.userId,
         normalized,
         input.label.trim(),
         input.tier,
@@ -105,9 +109,13 @@ export class DatasheetService {
   }
 
   public deleteOfficialDomain(id: string, actor: AuthActor): void {
-    const row = this.db.get<RawDomainRow>('SELECT * FROM official_domains WHERE id = ?', id);
+    const row = this.db.get<RawDomainRow>(
+      'SELECT * FROM official_domains WHERE id = ? AND user_id = ?',
+      id,
+      actor.userId,
+    );
     if (!row) throw new Error('域名记录不存在');
-    this.db.run('DELETE FROM official_domains WHERE id = ?', id);
+    this.db.run('DELETE FROM official_domains WHERE id = ? AND user_id = ?', id, actor.userId);
     this.audit.record({
       actor,
       action: 'settings.domain_delete',
@@ -120,7 +128,7 @@ export class DatasheetService {
     });
   }
 
-  public classifySourceUrl(sourceUrl: string | null): { domain: string | null; tier: SourceTier } {
+  public classifySourceUrl(userId: string, sourceUrl: string | null): { domain: string | null; tier: SourceTier } {
     if (!sourceUrl) return { domain: null, tier: 'manual_upload' };
     let hostname: string;
     try {
@@ -129,7 +137,8 @@ export class DatasheetService {
       return { domain: null, tier: 'unverified' };
     }
     const domains = this.db.all<{ domain: string; tier: 'official' | 'distributor' }>(
-      'SELECT domain, tier FROM official_domains',
+      'SELECT domain, tier FROM official_domains WHERE user_id = ?',
+      userId,
     );
     // Exact or subdomain match, preferring official over distributor if overlapping
     let matchedDistributor = false;
@@ -145,31 +154,33 @@ export class DatasheetService {
     return { domain: hostname, tier: matchedDistributor ? 'distributor' : 'unverified' };
   }
 
-  public listByComponent(componentId: string): Datasheet[] {
+  public listByComponent(userId: string, componentId: string): Datasheet[] {
     const rows = this.db.all<RawDatasheetRow>(
       `SELECT d.*,
-        (SELECT COUNT(*) FROM datasheet_notes n WHERE n.datasheet_id = d.id) as note_count
+        (SELECT COUNT(*) FROM datasheet_notes n WHERE n.user_id = d.user_id AND n.datasheet_id = d.id) as note_count
        FROM datasheets d
-       WHERE d.component_id = ? AND d.deleted_at IS NULL
+       WHERE d.user_id = ? AND d.component_id = ? AND d.deleted_at IS NULL
        ORDER BY d.is_primary DESC, d.created_at ASC`,
+      userId,
       componentId,
     );
     return rows.map(mapDatasheet);
   }
 
-  public getById(id: string): Datasheet | null {
+  public getById(userId: string, id: string): Datasheet | null {
     const row = this.db.get<RawDatasheetRow>(
       `SELECT d.*,
-        (SELECT COUNT(*) FROM datasheet_notes n WHERE n.datasheet_id = d.id) as note_count
+        (SELECT COUNT(*) FROM datasheet_notes n WHERE n.user_id = d.user_id AND n.datasheet_id = d.id) as note_count
        FROM datasheets d
-       WHERE d.id = ? AND d.deleted_at IS NULL`,
+       WHERE d.id = ? AND d.user_id = ? AND d.deleted_at IS NULL`,
       id,
+      userId,
     );
     return row ? mapDatasheet(row) : null;
   }
 
-  public resolveFile(id: string): { datasheet: Datasheet; filePath: string } | null {
-    const ds = this.getById(id);
+  public resolveFile(userId: string, id: string): { datasheet: Datasheet; filePath: string } | null {
+    const ds = this.getById(userId, id);
     if (!ds) return null;
     const filePath = this.storage.datasheetPath(ds.sha256);
     if (!fs.existsSync(filePath)) return null;
@@ -189,9 +200,11 @@ export class DatasheetService {
     },
     actor: AuthActor,
   ): Datasheet {
+    const userId = actor.userId;
     const comp = this.db.get<{ id: string; name: string; part_number: string }>(
-      'SELECT id, name, part_number FROM components WHERE id = ? AND deleted_at IS NULL',
+      'SELECT id, name, part_number FROM components WHERE id = ? AND user_id = ? AND deleted_at IS NULL',
       params.componentId,
+      userId,
     );
     if (!comp) throw new Error('元件不存在或已在回收站中');
 
@@ -201,7 +214,8 @@ export class DatasheetService {
 
     // Check duplicate sha256 on same component
     const dup = this.db.get<RawDatasheetRow>(
-      'SELECT * FROM datasheets WHERE component_id = ? AND sha256 = ? AND deleted_at IS NULL',
+      'SELECT * FROM datasheets WHERE user_id = ? AND component_id = ? AND sha256 = ? AND deleted_at IS NULL',
+      userId,
       params.componentId,
       saved.sha256,
     );
@@ -211,13 +225,14 @@ export class DatasheetService {
 
     const existingCount =
       this.db.get<{ cnt: number }>(
-        'SELECT COUNT(*) as cnt FROM datasheets WHERE component_id = ? AND deleted_at IS NULL',
+        'SELECT COUNT(*) as cnt FROM datasheets WHERE user_id = ? AND component_id = ? AND deleted_at IS NULL',
+        userId,
         params.componentId,
       )?.cnt ?? 0;
 
     const docType: DocType = params.docType ?? 'datasheet';
     const isPrimary = params.isPrimary !== undefined ? params.isPrimary : existingCount === 0;
-    const { domain, tier } = this.classifySourceUrl(params.sourceUrl ?? null);
+    const { domain, tier } = this.classifySourceUrl(userId, params.sourceUrl ?? null);
 
     const safeFileName = sanitizePdfFileName(params.fileName || `${comp.part_number}.pdf`);
     const title = (params.title ?? '').trim() || safeFileName.replace(/\.pdf$/i, '');
@@ -227,15 +242,20 @@ export class DatasheetService {
 
     return this.db.transaction(() => {
       if (isPrimary) {
-        this.db.run('UPDATE datasheets SET is_primary = 0 WHERE component_id = ? AND deleted_at IS NULL', params.componentId);
+        this.db.run(
+          'UPDATE datasheets SET is_primary = 0 WHERE user_id = ? AND component_id = ? AND deleted_at IS NULL',
+          userId,
+          params.componentId,
+        );
       }
       this.db.run(
         `INSERT INTO datasheets (
-          id, component_id, title, doc_type, version, is_primary,
+          id, user_id, component_id, title, doc_type, version, is_primary,
           source_url, source_domain, source_tier, sha256, file_name,
           file_size, page_count, collected_by, created_at, updated_at, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
         id,
+        userId,
         params.componentId,
         title,
         docType,
@@ -253,7 +273,7 @@ export class DatasheetService {
         now,
       );
 
-      const raw = this.db.get<RawDatasheetRow>('SELECT * FROM datasheets WHERE id = ?', id)!;
+      const raw = this.db.get<RawDatasheetRow>('SELECT * FROM datasheets WHERE id = ? AND user_id = ?', id, userId)!;
       this.audit.record({
         actor,
         action: 'datasheet.create',
@@ -265,7 +285,7 @@ export class DatasheetService {
         reversible: true,
       });
 
-      return this.getById(id)!;
+      return this.getById(userId, id)!;
     });
   }
 
@@ -280,6 +300,13 @@ export class DatasheetService {
     },
     actor: AuthActor,
   ): Promise<Datasheet> {
+    const comp = this.db.get<{ id: string }>(
+      'SELECT id FROM components WHERE id = ? AND user_id = ? AND deleted_at IS NULL',
+      params.componentId,
+      actor.userId,
+    );
+    if (!comp) throw new Error('元件不存在或已在回收站中');
+
     const fetched = await safeFetchBuffer(params.url, {
       maxBytes: this.config.maxDatasheetBytes,
       allowUnsafeLocalForTests: this.allowUnsafeFetchForTests,
@@ -318,20 +345,26 @@ export class DatasheetService {
     },
     actor: AuthActor,
   ): Datasheet {
-    const before = this.db.get<RawDatasheetRow>('SELECT * FROM datasheets WHERE id = ? AND deleted_at IS NULL', id);
+    const userId = actor.userId;
+    const before = this.db.get<RawDatasheetRow>(
+      'SELECT * FROM datasheets WHERE id = ? AND user_id = ? AND deleted_at IS NULL',
+      id,
+      userId,
+    );
     if (!before) throw new Error('数据手册不存在或已在回收站中');
 
     const now = new Date().toISOString();
     const nextUrl = input.sourceUrl !== undefined ? input.sourceUrl : before.source_url;
     const classified =
       input.sourceUrl !== undefined
-        ? this.classifySourceUrl(nextUrl)
+        ? this.classifySourceUrl(userId, nextUrl)
         : { domain: before.source_domain, tier: before.source_tier };
 
     return this.db.transaction(() => {
       if (input.isPrimary === true) {
         this.db.run(
-          'UPDATE datasheets SET is_primary = 0 WHERE component_id = ? AND id != ? AND deleted_at IS NULL',
+          'UPDATE datasheets SET is_primary = 0 WHERE user_id = ? AND component_id = ? AND id != ? AND deleted_at IS NULL',
+          userId,
           before.component_id,
           id,
         );
@@ -341,7 +374,7 @@ export class DatasheetService {
         `UPDATE datasheets SET
           title = ?, doc_type = ?, version = ?, is_primary = ?,
           source_url = ?, source_domain = ?, source_tier = ?, updated_at = ?
-         WHERE id = ?`,
+         WHERE id = ? AND user_id = ?`,
         input.title !== undefined ? input.title.trim() : before.title,
         input.docType !== undefined ? input.docType : before.doc_type,
         input.version !== undefined ? input.version.trim() : before.version,
@@ -351,9 +384,10 @@ export class DatasheetService {
         classified.tier,
         now,
         id,
+        userId,
       );
 
-      const after = this.db.get<RawDatasheetRow>('SELECT * FROM datasheets WHERE id = ?', id)!;
+      const after = this.db.get<RawDatasheetRow>('SELECT * FROM datasheets WHERE id = ? AND user_id = ?', id, userId)!;
       this.audit.record({
         actor,
         action: 'datasheet.update',
@@ -366,17 +400,28 @@ export class DatasheetService {
         reversible: true,
       });
 
-      return this.getById(id)!;
+      return this.getById(userId, id)!;
     });
   }
 
   public softDelete(id: string, actor: AuthActor): void {
-    const before = this.db.get<RawDatasheetRow>('SELECT * FROM datasheets WHERE id = ? AND deleted_at IS NULL', id);
+    const userId = actor.userId;
+    const before = this.db.get<RawDatasheetRow>(
+      'SELECT * FROM datasheets WHERE id = ? AND user_id = ? AND deleted_at IS NULL',
+      id,
+      userId,
+    );
     if (!before) throw new Error('数据手册不存在或已在回收站中');
     const now = new Date().toISOString();
     this.db.transaction(() => {
-      this.db.run('UPDATE datasheets SET deleted_at = ?, is_primary = 0, updated_at = ? WHERE id = ?', now, now, id);
-      ensureSinglePrimaryDatasheet(this.db, before.component_id, now);
+      this.db.run(
+        'UPDATE datasheets SET deleted_at = ?, is_primary = 0, updated_at = ? WHERE id = ? AND user_id = ?',
+        now,
+        now,
+        id,
+        userId,
+      );
+      ensureSinglePrimaryDatasheet(this.db, userId, before.component_id, now);
       this.audit.record({
         actor,
         action: 'datasheet.delete',
@@ -392,23 +437,30 @@ export class DatasheetService {
   }
 
   public restore(id: string, actor: AuthActor): Datasheet {
-    const before = this.db.get<RawDatasheetRow>('SELECT * FROM datasheets WHERE id = ? AND deleted_at IS NOT NULL', id);
+    const userId = actor.userId;
+    const before = this.db.get<RawDatasheetRow>(
+      'SELECT * FROM datasheets WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL',
+      id,
+      userId,
+    );
     if (!before) throw new Error('回收站中未找到该数据手册');
     const now = new Date().toISOString();
     return this.db.transaction(() => {
       const hasActivePrimary = this.db.get<{ id: string }>(
-        'SELECT id FROM datasheets WHERE component_id = ? AND id != ? AND deleted_at IS NULL AND is_primary = 1 LIMIT 1',
+        'SELECT id FROM datasheets WHERE user_id = ? AND component_id = ? AND id != ? AND deleted_at IS NULL AND is_primary = 1 LIMIT 1',
+        userId,
         before.component_id,
         id,
       );
       const restoredPrimary = hasActivePrimary ? 0 : 1;
       this.db.run(
-        'UPDATE datasheets SET deleted_at = NULL, is_primary = ?, updated_at = ? WHERE id = ?',
+        'UPDATE datasheets SET deleted_at = NULL, is_primary = ?, updated_at = ? WHERE id = ? AND user_id = ?',
         restoredPrimary,
         now,
         id,
+        userId,
       );
-      ensureSinglePrimaryDatasheet(this.db, before.component_id, now);
+      ensureSinglePrimaryDatasheet(this.db, userId, before.component_id, now);
       this.audit.record({
         actor,
         action: 'datasheet.restore',
@@ -420,17 +472,22 @@ export class DatasheetService {
         afterSnapshot: { ...before, deleted_at: null, is_primary: restoredPrimary },
         reversible: true,
       });
-      return this.getById(id)!;
+      return this.getById(userId, id)!;
     });
   }
 
   public permanentDelete(id: string, actor: AuthActor): void {
+    const userId = actor.userId;
     const sha256 = this.db.transaction(() => {
-      const before = this.db.get<RawDatasheetRow>('SELECT * FROM datasheets WHERE id = ? AND deleted_at IS NOT NULL', id);
+      const before = this.db.get<RawDatasheetRow>(
+        'SELECT * FROM datasheets WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL',
+        id,
+        userId,
+      );
       if (!before) throw new Error('只能彻底清理回收站中的数据手册');
 
-      this.audit.invalidateReversibleForDatasheet(id);
-      this.db.run('DELETE FROM datasheets WHERE id = ?', id);
+      this.audit.invalidateReversibleForDatasheet(userId, id);
+      this.db.run('DELETE FROM datasheets WHERE id = ? AND user_id = ?', id, userId);
       this.audit.record({
         actor,
         action: 'datasheet.purge',
@@ -446,14 +503,15 @@ export class DatasheetService {
     this.storage.cleanupOrphanDatasheet(this.db, sha256);
   }
 
-  public listDeleted(): Array<Datasheet & { componentName: string; componentPartNumber: string }> {
-    const rows = this.db.all<RawDatasheetRow>(`
-      SELECT d.*, c.name as component_name, c.part_number as component_part_number
-      FROM datasheets d
-      JOIN components c ON c.id = d.component_id
-      WHERE d.deleted_at IS NOT NULL AND c.deleted_at IS NULL
-      ORDER BY d.deleted_at DESC
-    `);
+  public listDeleted(userId: string): Array<Datasheet & { componentName: string; componentPartNumber: string }> {
+    const rows = this.db.all<RawDatasheetRow>(
+      `SELECT d.*, c.name as component_name, c.part_number as component_part_number
+       FROM datasheets d
+       JOIN components c ON c.id = d.component_id AND c.user_id = d.user_id
+       WHERE d.user_id = ? AND d.deleted_at IS NOT NULL AND c.deleted_at IS NULL
+       ORDER BY d.deleted_at DESC`,
+      userId,
+    );
     return rows.map((r) => ({
       ...mapDatasheet(r),
       componentName: r.component_name ?? '',
@@ -463,11 +521,12 @@ export class DatasheetService {
 
   // ---- Page Bookmarks & Reading Notes ----
 
-  public listNotes(datasheetId: string): DatasheetNote[] {
+  public listNotes(userId: string, datasheetId: string): DatasheetNote[] {
     const rows = this.db.all<RawNoteRow>(
       `SELECT * FROM datasheet_notes
-       WHERE datasheet_id = ?
+       WHERE user_id = ? AND datasheet_id = ?
        ORDER BY CASE WHEN page_number IS NULL THEN 0 ELSE 1 END, page_number ASC, created_at ASC`,
+      userId,
       datasheetId,
     );
     return rows.map(mapNote);
@@ -478,7 +537,8 @@ export class DatasheetService {
     input: { pageNumber?: number | null; title: string; content?: string; color?: NoteColor },
     actor: AuthActor,
   ): DatasheetNote {
-    const ds = this.getById(datasheetId);
+    const userId = actor.userId;
+    const ds = this.getById(userId, datasheetId);
     if (!ds) throw new Error('数据手册不存在或已在回收站中');
 
     const id = crypto.randomUUID();
@@ -489,9 +549,10 @@ export class DatasheetService {
     const color: NoteColor = input.color ?? 'blue';
 
     this.db.run(
-      `INSERT INTO datasheet_notes (id, datasheet_id, page_number, title, content, color, created_by, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO datasheet_notes (id, user_id, datasheet_id, page_number, title, content, color, created_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
+      userId,
       datasheetId,
       pageNumber,
       title,
@@ -502,7 +563,7 @@ export class DatasheetService {
       now,
     );
 
-    const raw = this.db.get<RawNoteRow>('SELECT * FROM datasheet_notes WHERE id = ?', id)!;
+    const raw = this.db.get<RawNoteRow>('SELECT * FROM datasheet_notes WHERE id = ? AND user_id = ?', id, userId)!;
     this.audit.record({
       actor,
       action: 'datasheet_note.create',
@@ -521,20 +582,22 @@ export class DatasheetService {
     input: { pageNumber?: number | null; title?: string; content?: string; color?: NoteColor },
     actor: AuthActor,
   ): DatasheetNote {
-    const before = this.db.get<RawNoteRow>('SELECT * FROM datasheet_notes WHERE id = ?', noteId);
+    const userId = actor.userId;
+    const before = this.db.get<RawNoteRow>('SELECT * FROM datasheet_notes WHERE id = ? AND user_id = ?', noteId, userId);
     if (!before) throw new Error('书签/笔记不存在');
 
     const now = new Date().toISOString();
     this.db.run(
-      `UPDATE datasheet_notes SET page_number = ?, title = ?, content = ?, color = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE datasheet_notes SET page_number = ?, title = ?, content = ?, color = ?, updated_at = ? WHERE id = ? AND user_id = ?`,
       input.pageNumber !== undefined ? input.pageNumber : before.page_number,
       input.title !== undefined ? input.title.trim() : before.title,
       input.content !== undefined ? input.content.trim() : before.content,
       input.color !== undefined ? input.color : before.color,
       now,
       noteId,
+      userId,
     );
-    const after = this.db.get<RawNoteRow>('SELECT * FROM datasheet_notes WHERE id = ?', noteId)!;
+    const after = this.db.get<RawNoteRow>('SELECT * FROM datasheet_notes WHERE id = ? AND user_id = ?', noteId, userId)!;
     this.audit.record({
       actor,
       action: 'datasheet_note.update',
@@ -550,9 +613,10 @@ export class DatasheetService {
   }
 
   public deleteNote(noteId: string, actor: AuthActor): void {
-    const before = this.db.get<RawNoteRow>('SELECT * FROM datasheet_notes WHERE id = ?', noteId);
+    const userId = actor.userId;
+    const before = this.db.get<RawNoteRow>('SELECT * FROM datasheet_notes WHERE id = ? AND user_id = ?', noteId, userId);
     if (!before) throw new Error('书签/笔记不存在');
-    this.db.run('DELETE FROM datasheet_notes WHERE id = ?', noteId);
+    this.db.run('DELETE FROM datasheet_notes WHERE id = ? AND user_id = ?', noteId, userId);
     this.audit.record({
       actor,
       action: 'datasheet_note.delete',

@@ -51,7 +51,7 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({ component, o
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-4" onClick={onClose}>
+    <div className="fixed inset-0 z-50 bg-[var(--overlay-scrim)] flex items-center justify-center p-4" onClick={onClose}>
       <div className="pv-card w-full max-w-md p-5" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-start justify-between gap-2 mb-4">
           <div className="min-w-0">
@@ -80,10 +80,8 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({ component, o
                 setChangeType('out');
                 setAmount('1');
               }}
-              className={`py-2 px-2 rounded-md text-xs font-medium border flex items-center justify-center gap-1.5 ${
-                changeType === 'out'
-                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                  : 'border-[var(--border-color)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]'
+              className={`pv-control px-2 flex items-center justify-center gap-1.5 ${
+                changeType === 'out' ? 'pv-control-active' : 'text-[var(--text-muted)]'
               }`}
             >
               <Minus className="w-3.5 h-3.5" /> 领用出库
@@ -94,10 +92,8 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({ component, o
                 setChangeType('in');
                 setAmount('10');
               }}
-              className={`py-2 px-2 rounded-md text-xs font-medium border flex items-center justify-center gap-1.5 ${
-                changeType === 'in'
-                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                  : 'border-[var(--border-color)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]'
+              className={`pv-control px-2 flex items-center justify-center gap-1.5 ${
+                changeType === 'in' ? 'pv-control-active' : 'text-[var(--text-muted)]'
               }`}
             >
               <Plus className="w-3.5 h-3.5" /> 补充入库
@@ -108,10 +104,8 @@ export const StockAdjustModal: React.FC<StockAdjustModalProps> = ({ component, o
                 setChangeType('set');
                 setAmount(component.quantity !== null ? String(component.quantity) : '');
               }}
-              className={`py-2 px-2 rounded-md text-xs font-medium border flex items-center justify-center gap-1.5 ${
-                changeType === 'set'
-                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                  : 'border-[var(--border-color)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]'
+              className={`pv-control px-2 flex items-center justify-center gap-1.5 ${
+                changeType === 'set' ? 'pv-control-active' : 'text-[var(--text-muted)]'
               }`}
             >
               <SlidersHorizontal className="w-3.5 h-3.5" /> 盘点设为

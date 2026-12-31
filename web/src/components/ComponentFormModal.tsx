@@ -146,7 +146,7 @@ export const ComponentFormModal: React.FC<ComponentFormModalProps> = ({
   }
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/50 flex items-center justify-center p-3 sm:p-4" onClick={onClose}>
+    <div className="fixed inset-0 z-50 bg-[var(--overlay-scrim)] flex items-center justify-center p-3 sm:p-4" onClick={onClose}>
       <div
         className="pv-card w-full max-w-2xl max-h-[92vh] flex flex-col overflow-hidden"
         onClick={(e) => e.stopPropagation()}

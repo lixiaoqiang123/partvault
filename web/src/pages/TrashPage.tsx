@@ -58,7 +58,7 @@ export const TrashPage: React.FC<TrashPageProps> = ({ onDataChanged }) => {
       <div className="px-4 py-3 border-b border-[var(--border-color)] bg-[var(--bg-surface)] shrink-0">
         <h2 className="text-base font-semibold text-[var(--ink-primary)]">软删除回收站</h2>
         <p className="text-xs text-[var(--ink-muted)]">
-          所有网页端与智能体发起的删除都会先停留在回收站，仅限管理员在此手动恢复或彻底清理。
+          所有网页端与智能体发起的删除都会先停留在当前账号的回收站，仅限账号本人在网页端手动恢复或彻底清理。
         </p>
       </div>
 
@@ -92,7 +92,7 @@ export const TrashPage: React.FC<TrashPageProps> = ({ onDataChanged }) => {
                         <button
                           type="button"
                           onClick={() => purgeComp(c)}
-                          className="px-3 py-1.5 rounded-md text-xs bg-[var(--danger-bg)] text-[var(--danger-ink)] hover:opacity-90 flex items-center gap-1"
+                          className="px-3 h-8 rounded-md text-xs pv-badge-danger hover:opacity-90 flex items-center gap-1 font-medium"
                         >
                           <Trash2 className="w-3.5 h-3.5" /> 彻底删除
                         </button>
@@ -125,7 +125,7 @@ export const TrashPage: React.FC<TrashPageProps> = ({ onDataChanged }) => {
                         <button
                           type="button"
                           onClick={() => purgeDs(d)}
-                          className="px-3 py-1.5 rounded-md text-xs bg-[var(--danger-bg)] text-[var(--danger-ink)] hover:opacity-90 flex items-center gap-1"
+                          className="px-3 h-8 rounded-md text-xs pv-badge-danger hover:opacity-90 flex items-center gap-1 font-medium"
                         >
                           <Trash2 className="w-3.5 h-3.5" /> 彻底删除
                         </button>

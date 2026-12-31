@@ -1,14 +1,18 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { tokenCreateSchema } from '@partvault/shared';
+import { registerWithInviteSchema, tokenCreateSchema, usernameSchema } from '@partvault/shared';
+import { HttpError } from '../errors.js';
 import type { AuditService } from '../services/audit.js';
 import { AuthOverloadError, SESSION_COOKIE_NAME, type AuthService } from '../services/auth.js';
 
-const setupPasswordSchema = z.object({
+const setupAdminSchema = z.object({
+  username: usernameSchema.optional().default('admin'),
+  displayName: z.string().trim().max(60).optional(),
   password: z.string().min(6, '密码长度至少为 6 位').max(200, '密码长度不能超过 200 位'),
 });
 
-const loginPasswordSchema = z.object({
+const loginSchema = z.object({
+  username: z.string().trim().min(1, '请输入用户名').max(64).optional().default('admin'),
   password: z.string().min(1, '请输入密码').max(200, '密码长度不能超过 200 位'),
 });
 
@@ -26,67 +30,88 @@ export function createAuthRouter(auth: AuthService, audit: AuditService): Router
     res.json({
       initialized,
       authenticated: Boolean(actor),
-      actor: actor ? { type: actor.type, name: actor.name, permission: actor.permission } : null,
+      actor: actor
+        ? {
+            type: actor.type,
+            userId: actor.userId,
+            username: actor.username,
+            role: actor.role,
+            name: actor.name,
+            permission: actor.permission,
+          }
+        : null,
     });
   });
 
   router.post('/setup', async (req, res) => {
     if (auth.isInitialized()) {
-      res.status(400).json({ error: '系统已经初始化过主密码，请直接登录' });
+      res.status(400).json({ error: '系统已经初始化过管理员账号，请直接登录' });
       return;
     }
-    const parsed = setupPasswordSchema.safeParse(req.body);
+    const parsed = setupAdminSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || '参数错误' });
       return;
     }
+    let user;
     try {
-      await auth.initializeAdminPassword(parsed.data.password);
+      user = await auth.initializeFirstAdmin(parsed.data);
     } catch (err) {
       if (err instanceof AuthOverloadError) {
         res.setHeader('Retry-After', '2');
         res.status(429).json({ error: err.message, code: 'RATE_LIMITED' });
         return;
       }
-      res.status(400).json({ error: err instanceof Error ? err.message : '初始化密码失败' });
+      const status = err instanceof HttpError ? err.status : 400;
+      res.status(status).json({ error: err instanceof Error ? err.message : '初始化账号失败' });
       return;
     }
-    const session = auth.createSession();
+
+    const session = auth.createSession(user.id);
     auth.setSessionCookie(req, res, session.rawToken);
     audit.record({
-      actor: { type: 'admin', name: '管理员', permission: 'read_write' },
+      userId: user.id,
+      actor: {
+        type: 'user',
+        userId: user.id,
+        username: user.username,
+        role: user.role,
+        name: user.displayName,
+        permission: 'read_write',
+      },
       action: 'settings.setup_password',
       entityType: 'settings',
-      entityId: 'admin_password',
-      entityLabel: '主密码',
-      summary: '首次初始化管理员主密码',
+      entityId: user.id,
+      entityLabel: user.username,
+      summary: `首次初始化超级管理员账号「${user.username}」`,
       reversible: false,
     });
-    res.json({ ok: true });
+    res.json({ ok: true, user });
   });
 
   router.post('/login', async (req, res) => {
     if (!auth.isInitialized()) {
-      res.status(400).json({ error: '请先设置初始管理员密码', code: 'NOT_INITIALIZED' });
+      res.status(400).json({ error: '请先初始化管理员账号', code: 'NOT_INITIALIZED' });
       return;
     }
-    const parsed = loginPasswordSchema.safeParse(req.body);
+    const parsed = loginSchema.safeParse(req.body);
     if (!parsed.success) {
-      res.status(400).json({ error: parsed.error.issues[0]?.message || '密码格式无效' });
+      res.status(400).json({ error: parsed.error.issues[0]?.message || '登录参数无效' });
       return;
     }
 
     const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
-    const limit = auth.loginLimiter.check(clientIp);
+    const loginAccountKey = parsed.data.username.trim().toLowerCase();
+    const limit = auth.loginLimiter.check(clientIp, loginAccountKey);
     if (!limit.allowed) {
       res.setHeader('Retry-After', String(limit.retryAfterSec));
       res.status(429).json({ error: limit.reason || '登录请求过于频繁，请稍后再试', code: 'RATE_LIMITED' });
       return;
     }
 
-    let ok = false;
+    let result;
     try {
-      ok = await auth.verifyAdminPassword(parsed.data.password);
+      result = await auth.authenticateCredentials(parsed.data.username, parsed.data.password);
     } catch (err) {
       if (err instanceof AuthOverloadError) {
         res.setHeader('Retry-After', '2');
@@ -96,16 +121,77 @@ export function createAuthRouter(auth: AuthService, audit: AuditService): Router
       throw err;
     }
 
-    if (!ok) {
-      auth.loginLimiter.recordFailure(clientIp);
-      res.status(401).json({ error: '密码错误' });
+    if (!result.ok) {
+      auth.loginLimiter.recordFailure(clientIp, loginAccountKey);
+      if (result.reason === 'ACCOUNT_DISABLED') {
+        res.status(403).json({ error: '该账号已被管理员禁用', code: 'ACCOUNT_DISABLED' });
+        return;
+      }
+      res.status(401).json({ error: '用户名或密码错误' });
       return;
     }
 
-    auth.loginLimiter.recordSuccess(clientIp);
-    const session = auth.createSession();
+    auth.loginLimiter.recordSuccess(clientIp, loginAccountKey);
+    const session = auth.createSession(result.user.id);
     auth.setSessionCookie(req, res, session.rawToken);
-    res.json({ ok: true });
+    res.json({ ok: true, user: result.user });
+  });
+
+  router.post('/register', async (req, res) => {
+    if (!auth.isInitialized()) {
+      res.status(400).json({ error: '系统尚未初始化，请先由管理员完成初始化', code: 'NOT_INITIALIZED' });
+      return;
+    }
+    const parsed = registerWithInviteSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || '注册参数无效' });
+      return;
+    }
+
+    const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+    const limit = auth.registerLimiter.check(clientIp);
+    if (!limit.allowed) {
+      res.setHeader('Retry-After', String(limit.retryAfterSec));
+      res.status(429).json({ error: limit.reason || '注册请求过于频繁，请稍后再试', code: 'RATE_LIMITED' });
+      return;
+    }
+
+    let user;
+    try {
+      user = await auth.registerWithInvite(parsed.data);
+    } catch (err) {
+      if (err instanceof AuthOverloadError) {
+        res.setHeader('Retry-After', '2');
+        res.status(429).json({ error: err.message, code: 'RATE_LIMITED' });
+        return;
+      }
+      auth.registerLimiter.recordFailure(clientIp);
+      const status = err instanceof HttpError ? err.status : 400;
+      res.status(status).json({ error: err instanceof Error ? err.message : '注册失败' });
+      return;
+    }
+
+    auth.registerLimiter.recordSuccess(clientIp);
+    const session = auth.createSession(user.id);
+    auth.setSessionCookie(req, res, session.rawToken);
+    audit.record({
+      userId: user.id,
+      actor: {
+        type: 'user',
+        userId: user.id,
+        username: user.username,
+        role: user.role,
+        name: user.displayName,
+        permission: 'read_write',
+      },
+      action: 'user.register',
+      entityType: 'user',
+      entityId: user.id,
+      entityLabel: user.username,
+      summary: `通过邀请码注册账号「${user.username}」`,
+      reversible: false,
+    });
+    res.status(201).json({ ok: true, user });
   });
 
   router.post('/logout', (req, res) => {
@@ -115,49 +201,49 @@ export function createAuthRouter(auth: AuthService, audit: AuditService): Router
     res.json({ ok: true });
   });
 
-  router.post('/password', auth.requireAuth({ adminOnly: true }), async (req, res) => {
+  router.post('/password', auth.requireAuth({ webOnly: true }), async (req, res) => {
     const parsed = changePasswordSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || '参数错误' });
       return;
     }
     try {
-      const valid = await auth.verifyAdminPassword(parsed.data.currentPassword);
-      if (!valid) {
-        res.status(401).json({ error: '当前密码不正确' });
+      await auth.changeOwnPassword(req.actor!.userId, parsed.data.currentPassword, parsed.data.newPassword);
+    } catch (err) {
+      if (err instanceof AuthOverloadError) {
+        res.setHeader('Retry-After', '2');
+        res.status(429).json({ error: err.message, code: 'RATE_LIMITED' });
         return;
       }
-      await auth.setAdminPassword(parsed.data.newPassword);
-    } catch (err) {
-      const status = err instanceof AuthOverloadError ? 429 : 400;
+      const status = err instanceof HttpError ? err.status : 400;
       res.status(status).json({ error: err instanceof Error ? err.message : '修改密码失败' });
       return;
     }
-    const session = auth.createSession();
+    const session = auth.createSession(req.actor!.userId);
     auth.setSessionCookie(req, res, session.rawToken);
     audit.record({
       actor: req.actor!,
       action: 'settings.change_password',
       entityType: 'settings',
-      entityId: 'admin_password',
-      entityLabel: '主密码',
-      summary: '修改管理员登录主密码',
+      entityId: req.actor!.userId,
+      entityLabel: req.actor!.username,
+      summary: '修改当前账号登录密码',
       reversible: false,
     });
     res.json({ ok: true });
   });
 
-  router.get('/tokens', auth.requireAuth({ adminOnly: true }), (_req, res) => {
-    res.json({ items: auth.listApiTokens() });
+  router.get('/tokens', auth.requireAuth({ webOnly: true }), (req, res) => {
+    res.json({ items: auth.listApiTokens(req.actor!.userId) });
   });
 
-  router.post('/tokens', auth.requireAuth({ adminOnly: true }), (req, res) => {
+  router.post('/tokens', auth.requireAuth({ webOnly: true }), (req, res) => {
     const parsed = tokenCreateSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({ error: parsed.error.issues[0]?.message || '参数错误' });
       return;
     }
-    const created = auth.createApiToken(parsed.data.name, parsed.data.permission);
+    const created = auth.createApiToken(req.actor!.userId, parsed.data.name, parsed.data.permission);
     audit.record({
       actor: req.actor!,
       action: 'settings.token_create',
@@ -171,9 +257,9 @@ export function createAuthRouter(auth: AuthService, audit: AuditService): Router
     res.status(201).json(created);
   });
 
-  router.delete('/tokens/:id', auth.requireAuth({ adminOnly: true }), (req, res) => {
+  router.delete('/tokens/:id', auth.requireAuth({ webOnly: true }), (req, res) => {
     const id = String(req.params.id);
-    const ok = auth.revokeApiToken(id);
+    const ok = auth.revokeApiToken(req.actor!.userId, id);
     if (!ok) {
       res.status(404).json({ error: '密钥不存在或已吊销' });
       return;

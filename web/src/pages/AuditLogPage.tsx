@@ -86,7 +86,7 @@ export const AuditLogPage: React.FC<AuditLogPageProps> = ({ onDataChanged }) => 
       <div className="px-4 py-3 border-b border-[var(--border-color)] bg-[var(--bg-surface)] flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div>
           <h2 className="text-base font-semibold text-[var(--ink-primary)]">操作审计日志</h2>
-          <p className="text-xs text-[var(--ink-muted)]">记录网页管理员与外部智能体的每一次增删改、库存调整和手册变更，支持一键回滚。</p>
+          <p className="text-xs text-[var(--ink-muted)]">记录当前账号在网页端与外部智能体的每一次增删改、库存调整和手册变更，支持一键回滚。</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative">
@@ -99,7 +99,7 @@ export const AuditLogPage: React.FC<AuditLogPageProps> = ({ onDataChanged }) => 
                 setPage(1);
               }}
               placeholder="搜型号、智能体名或动作..."
-              className="pv-input pl-8 pr-3 py-1.5 text-xs w-48"
+              className="pv-input h-8 pl-8 pr-3 text-xs w-48"
             />
           </div>
           <select
@@ -108,11 +108,11 @@ export const AuditLogPage: React.FC<AuditLogPageProps> = ({ onDataChanged }) => 
               setActorType(e.target.value);
               setPage(1);
             }}
-            className="pv-input px-2.5 py-1.5 text-xs"
+            className="pv-control px-2.5 cursor-pointer"
           >
             <option value="">全部操作者</option>
             <option value="agent">仅智能体操作</option>
-            <option value="admin">仅管理员操作</option>
+            <option value="user">仅网页端操作</option>
           </select>
           <select
             value={entityType}
@@ -120,7 +120,7 @@ export const AuditLogPage: React.FC<AuditLogPageProps> = ({ onDataChanged }) => 
               setEntityType(e.target.value);
               setPage(1);
             }}
-            className="pv-input px-2.5 py-1.5 text-xs"
+            className="pv-control px-2.5 cursor-pointer"
           >
             <option value="">全部对象</option>
             <option value="component">元件与库存</option>
@@ -129,6 +129,8 @@ export const AuditLogPage: React.FC<AuditLogPageProps> = ({ onDataChanged }) => 
             <option value="image">图片附件</option>
             <option value="batch">批量迁移</option>
             <option value="settings">系统设置</option>
+            <option value="user">账号管理</option>
+            <option value="invite">注册邀请码</option>
           </select>
         </div>
       </div>
@@ -168,10 +170,8 @@ export const AuditLogPage: React.FC<AuditLogPageProps> = ({ onDataChanged }) => 
                       <div className="min-w-0">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span
-                            className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded font-medium ${
-                              log.actorType === 'agent'
-                                ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                                : 'bg-[var(--bg-subtle)] text-[var(--ink-secondary)]'
+                            className={`inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded font-medium pv-badge-neutral ${
+                              log.actorType === 'agent' ? 'text-[var(--text)]' : ''
                             }`}
                           >
                             {log.actorType === 'agent' ? <Bot className="w-3 h-3" /> : <User className="w-3 h-3" />}

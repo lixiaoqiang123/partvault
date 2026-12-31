@@ -89,12 +89,12 @@ export class ComponentService {
     private readonly audit: AuditService,
   ) {}
 
-  public list(params: ComponentSearchParams): { items: ComponentItem[]; total: number } {
-    const where: string[] = ['c.deleted_at IS NULL'];
-    const args: Array<string | number> = [];
+  public list(userId: string, params: ComponentSearchParams): { items: ComponentItem[]; total: number } {
+    const where: string[] = ['c.user_id = ?', 'c.deleted_at IS NULL'];
+    const args: Array<string | number> = [userId];
 
     if (params.categoryId) {
-      const ids = this.categories.getDescendantIds(params.categoryId);
+      const ids = this.categories.getDescendantIds(userId, params.categoryId);
       const placeholders = ids.map(() => '?').join(', ');
       where.push(`c.category_id IN (${placeholders})`);
       args.push(...ids);
@@ -116,7 +116,7 @@ export class ComponentService {
 
     if (params.missingDatasheetOnly) {
       where.push(
-        'c.needs_datasheet = 1 AND NOT EXISTS (SELECT 1 FROM datasheets d WHERE d.component_id = c.id AND d.deleted_at IS NULL)',
+        'c.needs_datasheet = 1 AND NOT EXISTS (SELECT 1 FROM datasheets d WHERE d.user_id = c.user_id AND d.component_id = c.id AND d.deleted_at IS NULL)',
       );
     }
 
@@ -172,11 +172,11 @@ export class ComponentService {
     const rows = this.db.all<RawComponentRow>(
       `SELECT c.*,
         cat.name as category_name,
-        (SELECT COUNT(*) FROM datasheets d WHERE d.component_id = c.id AND d.deleted_at IS NULL) as datasheet_count,
-        (SELECT COUNT(*) FROM component_images img WHERE img.component_id = c.id) as image_count,
-        (SELECT img.id FROM component_images img WHERE img.component_id = c.id ORDER BY img.sort_order ASC, img.created_at ASC LIMIT 1) as primary_image_id
+        (SELECT COUNT(*) FROM datasheets d WHERE d.user_id = c.user_id AND d.component_id = c.id AND d.deleted_at IS NULL) as datasheet_count,
+        (SELECT COUNT(*) FROM component_images img WHERE img.user_id = c.user_id AND img.component_id = c.id) as image_count,
+        (SELECT img.id FROM component_images img WHERE img.user_id = c.user_id AND img.component_id = c.id ORDER BY img.sort_order ASC, img.created_at ASC LIMIT 1) as primary_image_id
        FROM components c
-       LEFT JOIN categories cat ON cat.id = c.category_id
+       LEFT JOIN categories cat ON cat.id = c.category_id AND cat.user_id = c.user_id
        ${whereSql}
        ${orderSql}
        LIMIT ? OFFSET ?`,
@@ -191,17 +191,18 @@ export class ComponentService {
     };
   }
 
-  public getDetail(id: string): ComponentDetail | null {
+  public getDetail(userId: string, id: string): ComponentDetail | null {
     const row = this.db.get<RawComponentRow>(
       `SELECT c.*,
         cat.name as category_name,
-        (SELECT COUNT(*) FROM datasheets d WHERE d.component_id = c.id AND d.deleted_at IS NULL) as datasheet_count,
-        (SELECT COUNT(*) FROM component_images img WHERE img.component_id = c.id) as image_count,
-        (SELECT img.id FROM component_images img WHERE img.component_id = c.id ORDER BY img.sort_order ASC, img.created_at ASC LIMIT 1) as primary_image_id
+        (SELECT COUNT(*) FROM datasheets d WHERE d.user_id = c.user_id AND d.component_id = c.id AND d.deleted_at IS NULL) as datasheet_count,
+        (SELECT COUNT(*) FROM component_images img WHERE img.user_id = c.user_id AND img.component_id = c.id) as image_count,
+        (SELECT img.id FROM component_images img WHERE img.user_id = c.user_id AND img.component_id = c.id ORDER BY img.sort_order ASC, img.created_at ASC LIMIT 1) as primary_image_id
        FROM components c
-       LEFT JOIN categories cat ON cat.id = c.category_id
-       WHERE c.id = ? AND c.deleted_at IS NULL`,
+       LEFT JOIN categories cat ON cat.id = c.category_id AND cat.user_id = c.user_id
+       WHERE c.id = ? AND c.user_id = ? AND c.deleted_at IS NULL`,
       id,
+      userId,
     );
     if (!row) return null;
 
@@ -226,10 +227,11 @@ export class ComponentService {
       note_count: number;
     }>(
       `SELECT d.*,
-        (SELECT COUNT(*) FROM datasheet_notes n WHERE n.datasheet_id = d.id) as note_count
+        (SELECT COUNT(*) FROM datasheet_notes n WHERE n.user_id = d.user_id AND n.datasheet_id = d.id) as note_count
        FROM datasheets d
-       WHERE d.component_id = ? AND d.deleted_at IS NULL
+       WHERE d.user_id = ? AND d.component_id = ? AND d.deleted_at IS NULL
        ORDER BY d.is_primary DESC, d.created_at ASC`,
+      userId,
       id,
     );
 
@@ -254,7 +256,7 @@ export class ComponentService {
       noteCount: d.note_count,
     }));
 
-    const images = this.images.listByComponent(id);
+    const images = this.images.listByComponent(userId, id);
 
     const txRows = this.db.all<{
       id: string;
@@ -266,11 +268,12 @@ export class ComponentService {
       before_stock_note: string;
       after_stock_note: string;
       reason: string;
-      actor_type: 'admin' | 'agent' | 'system';
+      actor_type: StockTransaction['actorType'];
       actor_name: string;
       created_at: string;
     }>(
-      'SELECT * FROM stock_transactions WHERE component_id = ? ORDER BY created_at DESC LIMIT 30',
+      'SELECT * FROM stock_transactions WHERE user_id = ? AND component_id = ? ORDER BY created_at DESC LIMIT 30',
+      userId,
       id,
     );
 
@@ -298,13 +301,14 @@ export class ComponentService {
   }
 
   public create(input: ComponentCreateInput, actor: AuthActor, options: { skipAudit?: boolean } = {}): ComponentItem {
+    const userId = actor.userId;
     const id = crypto.randomUUID();
     const now = new Date().toISOString();
     const recordedAt = input.recordedAt?.trim() || now.slice(0, 10);
 
     let needsDatasheet = input.needsDatasheet;
     if (input.categoryId) {
-      const cat = this.categories.getById(input.categoryId);
+      const cat = this.categories.getById(userId, input.categoryId);
       if (!cat) {
         throw new HttpError(400, `指定的分类不存在: ${input.categoryId}`);
       }
@@ -316,12 +320,13 @@ export class ComponentService {
     return this.db.transaction(() => {
       this.db.run(
         `INSERT INTO components (
-          id, name, part_number, manufacturer, marking, category_id, package_type,
+          id, user_id, name, part_number, manufacturer, marking, category_id, package_type,
           description, specs_json, tags_json, quantity, quantity_unit, stock_note,
           min_stock, location, remark, needs_datasheet, needs_verification,
           recorded_at, created_at, updated_at, deleted_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
         id,
+        userId,
         input.name.trim(),
         input.partNumber.trim(),
         (input.manufacturer ?? '').trim(),
@@ -344,7 +349,7 @@ export class ComponentService {
         now,
       );
 
-      const raw = this.db.get<RawComponentRow>('SELECT * FROM components WHERE id = ?', id)!;
+      const raw = this.db.get<RawComponentRow>('SELECT * FROM components WHERE id = ? AND user_id = ?', id, userId)!;
       if (!options.skipAudit) {
         this.audit.record({
           actor,
@@ -357,21 +362,22 @@ export class ComponentService {
           reversible: true,
         });
       }
-      return this.getById(id)!;
+      return this.getById(userId, id)!;
     });
   }
 
-  public getById(id: string): ComponentItem | null {
+  public getById(userId: string, id: string): ComponentItem | null {
     const row = this.db.get<RawComponentRow>(
       `SELECT c.*,
         cat.name as category_name,
-        (SELECT COUNT(*) FROM datasheets d WHERE d.component_id = c.id AND d.deleted_at IS NULL) as datasheet_count,
-        (SELECT COUNT(*) FROM component_images img WHERE img.component_id = c.id) as image_count,
-        (SELECT img.id FROM component_images img WHERE img.component_id = c.id ORDER BY img.sort_order ASC, img.created_at ASC LIMIT 1) as primary_image_id
+        (SELECT COUNT(*) FROM datasheets d WHERE d.user_id = c.user_id AND d.component_id = c.id AND d.deleted_at IS NULL) as datasheet_count,
+        (SELECT COUNT(*) FROM component_images img WHERE img.user_id = c.user_id AND img.component_id = c.id) as image_count,
+        (SELECT img.id FROM component_images img WHERE img.user_id = c.user_id AND img.component_id = c.id ORDER BY img.sort_order ASC, img.created_at ASC LIMIT 1) as primary_image_id
        FROM components c
-       LEFT JOIN categories cat ON cat.id = c.category_id
-       WHERE c.id = ? AND c.deleted_at IS NULL`,
+       LEFT JOIN categories cat ON cat.id = c.category_id AND cat.user_id = c.user_id
+       WHERE c.id = ? AND c.user_id = ? AND c.deleted_at IS NULL`,
       id,
+      userId,
     );
     return row ? mapComponent(row) : null;
   }
@@ -381,11 +387,16 @@ export class ComponentService {
     input: Partial<Omit<ComponentCreateInput, 'quantity' | 'quantityUnit' | 'stockNote'>>,
     actor: AuthActor,
   ): ComponentItem {
-    const before = this.db.get<RawComponentRow>('SELECT * FROM components WHERE id = ? AND deleted_at IS NULL', id);
+    const userId = actor.userId;
+    const before = this.db.get<RawComponentRow>(
+      'SELECT * FROM components WHERE id = ? AND user_id = ? AND deleted_at IS NULL',
+      id,
+      userId,
+    );
     if (!before) throw new HttpError(404, '元件不存在或已在回收站中');
 
     if (input.categoryId !== undefined && input.categoryId !== null && input.categoryId !== '') {
-      const cat = this.categories.getById(input.categoryId);
+      const cat = this.categories.getById(userId, input.categoryId);
       if (!cat) {
         throw new HttpError(400, `指定的分类不存在: ${input.categoryId}`);
       }
@@ -422,7 +433,7 @@ export class ComponentService {
     }
 
     if (Object.keys(afterDiff).length === 0) {
-      return this.getById(id)!;
+      return this.getById(userId, id)!;
     }
 
     return this.db.transaction(() => {
@@ -432,7 +443,7 @@ export class ComponentService {
           package_type = ?, description = ?, specs_json = ?, tags_json = ?,
           min_stock = ?, location = ?, remark = ?, needs_datasheet = ?, needs_verification = ?,
           recorded_at = ?, updated_at = ?
-         WHERE id = ?`,
+         WHERE id = ? AND user_id = ?`,
         nextValues.name,
         nextValues.part_number,
         nextValues.manufacturer,
@@ -450,9 +461,10 @@ export class ComponentService {
         nextValues.recorded_at,
         now,
         id,
+        userId,
       );
 
-      const after = this.db.get<RawComponentRow>('SELECT * FROM components WHERE id = ?', id)!;
+      const after = this.db.get<RawComponentRow>('SELECT * FROM components WHERE id = ? AND user_id = ?', id, userId)!;
       this.audit.record({
         actor,
         action: 'component.update',
@@ -465,7 +477,7 @@ export class ComponentService {
         reversible: true,
       });
 
-      return this.getById(id)!;
+      return this.getById(userId, id)!;
     });
   }
 
@@ -480,7 +492,12 @@ export class ComponentService {
     },
     actor: AuthActor,
   ): ComponentItem {
-    const before = this.db.get<RawComponentRow>('SELECT * FROM components WHERE id = ? AND deleted_at IS NULL', id);
+    const userId = actor.userId;
+    const before = this.db.get<RawComponentRow>(
+      'SELECT * FROM components WHERE id = ? AND user_id = ? AND deleted_at IS NULL',
+      id,
+      userId,
+    );
     if (!before) throw new Error('元件不存在或已在回收站中');
 
     let afterQty: number | null = before.quantity;
@@ -511,19 +528,21 @@ export class ComponentService {
 
     return this.db.transaction(() => {
       this.db.run(
-        'UPDATE components SET quantity = ?, quantity_unit = ?, stock_note = ?, updated_at = ? WHERE id = ?',
+        'UPDATE components SET quantity = ?, quantity_unit = ?, stock_note = ?, updated_at = ? WHERE id = ? AND user_id = ?',
         afterQty,
         nextUnit,
         nextNote,
         now,
         id,
+        userId,
       );
 
       this.db.run(
         `INSERT INTO stock_transactions
-         (id, component_id, change_type, delta, before_quantity, after_quantity, before_stock_note, after_stock_note, reason, actor_type, actor_name, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, user_id, component_id, change_type, delta, before_quantity, after_quantity, before_stock_note, after_stock_note, reason, actor_type, actor_name, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         crypto.randomUUID(),
+        userId,
         id,
         input.changeType,
         delta,
@@ -558,16 +577,21 @@ export class ComponentService {
         reversible: true,
       });
 
-      return this.getById(id)!;
+      return this.getById(userId, id)!;
     });
   }
 
   public softDelete(id: string, actor: AuthActor): void {
-    const before = this.db.get<RawComponentRow>('SELECT * FROM components WHERE id = ? AND deleted_at IS NULL', id);
+    const userId = actor.userId;
+    const before = this.db.get<RawComponentRow>(
+      'SELECT * FROM components WHERE id = ? AND user_id = ? AND deleted_at IS NULL',
+      id,
+      userId,
+    );
     if (!before) throw new Error('元件不存在或已在回收站中');
     const now = new Date().toISOString();
     this.db.transaction(() => {
-      this.db.run('UPDATE components SET deleted_at = ?, updated_at = ? WHERE id = ?', now, now, id);
+      this.db.run('UPDATE components SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?', now, now, id, userId);
       this.audit.record({
         actor,
         action: 'component.delete',
@@ -583,11 +607,16 @@ export class ComponentService {
   }
 
   public restore(id: string, actor: AuthActor): ComponentItem {
-    const before = this.db.get<RawComponentRow>('SELECT * FROM components WHERE id = ? AND deleted_at IS NOT NULL', id);
+    const userId = actor.userId;
+    const before = this.db.get<RawComponentRow>(
+      'SELECT * FROM components WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL',
+      id,
+      userId,
+    );
     if (!before) throw new Error('回收站中未找到该元件');
     const now = new Date().toISOString();
     return this.db.transaction(() => {
-      this.db.run('UPDATE components SET deleted_at = NULL, updated_at = ? WHERE id = ?', now, id);
+      this.db.run('UPDATE components SET deleted_at = NULL, updated_at = ? WHERE id = ? AND user_id = ?', now, id, userId);
       this.audit.record({
         actor,
         action: 'component.restore',
@@ -599,23 +628,33 @@ export class ComponentService {
         afterSnapshot: { ...before, deleted_at: null },
         reversible: true,
       });
-      return this.getById(id)!;
+      return this.getById(userId, id)!;
     });
   }
 
   public permanentDelete(id: string, actor: AuthActor): void {
+    const userId = actor.userId;
     const { dsHashes, imgBlobs } = this.db.transaction(() => {
-      const before = this.db.get<RawComponentRow>('SELECT * FROM components WHERE id = ? AND deleted_at IS NOT NULL', id);
+      const before = this.db.get<RawComponentRow>(
+        'SELECT * FROM components WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL',
+        id,
+        userId,
+      );
       if (!before) throw new Error('只能彻底清理回收站中的元件');
 
-      const dsRows = this.db.all<{ sha256: string }>('SELECT sha256 FROM datasheets WHERE component_id = ?', id);
-      const activeImgRows = this.db.all<{ sha256: string; mime_type: string }>(
-        'SELECT sha256, mime_type FROM component_images WHERE component_id = ?',
+      const dsRows = this.db.all<{ sha256: string }>(
+        'SELECT sha256 FROM datasheets WHERE user_id = ? AND component_id = ?',
+        userId,
         id,
       );
-      const deletedImgRows = this.audit.invalidateReversibleForComponent(id);
+      const activeImgRows = this.db.all<{ sha256: string; mime_type: string }>(
+        'SELECT sha256, mime_type FROM component_images WHERE user_id = ? AND component_id = ?',
+        userId,
+        id,
+      );
+      const deletedImgRows = this.audit.invalidateReversibleForComponent(userId, id);
 
-      this.db.run('DELETE FROM components WHERE id = ?', id);
+      this.db.run('DELETE FROM components WHERE id = ? AND user_id = ?', id, userId);
       this.audit.record({
         actor,
         action: 'component.purge',
@@ -648,30 +687,34 @@ export class ComponentService {
     }
   }
 
-  public listDeleted(): ComponentItem[] {
-    const rows = this.db.all<RawComponentRow>(`
-      SELECT c.*,
+  public listDeleted(userId: string): ComponentItem[] {
+    const rows = this.db.all<RawComponentRow>(
+      `SELECT c.*,
         cat.name as category_name,
-        (SELECT COUNT(*) FROM datasheets d WHERE d.component_id = c.id) as datasheet_count,
-        (SELECT COUNT(*) FROM component_images img WHERE img.component_id = c.id) as image_count,
-        (SELECT img.id FROM component_images img WHERE img.component_id = c.id ORDER BY img.sort_order ASC LIMIT 1) as primary_image_id
+        (SELECT COUNT(*) FROM datasheets d WHERE d.user_id = c.user_id AND d.component_id = c.id) as datasheet_count,
+        (SELECT COUNT(*) FROM component_images img WHERE img.user_id = c.user_id AND img.component_id = c.id) as image_count,
+        (SELECT img.id FROM component_images img WHERE img.user_id = c.user_id AND img.component_id = c.id ORDER BY img.sort_order ASC LIMIT 1) as primary_image_id
       FROM components c
-      LEFT JOIN categories cat ON cat.id = c.category_id
-      WHERE c.deleted_at IS NOT NULL
-      ORDER BY c.deleted_at DESC
-    `);
+      LEFT JOIN categories cat ON cat.id = c.category_id AND cat.user_id = c.user_id
+      WHERE c.user_id = ? AND c.deleted_at IS NOT NULL
+      ORDER BY c.deleted_at DESC`,
+      userId,
+    );
     return rows.map(mapComponent);
   }
 
-  public getFacets(): { packages: string[]; locations: string[]; tags: string[]; specKeys: string[] } {
+  public getFacets(userId: string): { packages: string[]; locations: string[]; tags: string[]; specKeys: string[] } {
     const pkgRows = this.db.all<{ v: string }>(
-      "SELECT DISTINCT package_type as v FROM components WHERE deleted_at IS NULL AND package_type != '' ORDER BY package_type ASC",
+      "SELECT DISTINCT package_type as v FROM components WHERE user_id = ? AND deleted_at IS NULL AND package_type != '' ORDER BY package_type ASC",
+      userId,
     );
     const locRows = this.db.all<{ v: string }>(
-      "SELECT DISTINCT location as v FROM components WHERE deleted_at IS NULL AND location != '' ORDER BY location ASC",
+      "SELECT DISTINCT location as v FROM components WHERE user_id = ? AND deleted_at IS NULL AND location != '' ORDER BY location ASC",
+      userId,
     );
     const metaRows = this.db.all<{ tags_json: string; specs_json: string }>(
-      'SELECT tags_json, specs_json FROM components WHERE deleted_at IS NULL',
+      'SELECT tags_json, specs_json FROM components WHERE user_id = ? AND deleted_at IS NULL',
+      userId,
     );
     const tagSet = new Set<string>();
     const specKeySet = new Set<string>();
@@ -695,34 +738,40 @@ export class ComponentService {
     };
   }
 
-  public getSummary(): InventorySummary {
+  public getSummary(userId: string): InventorySummary {
     const totalComponents =
-      this.db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM components WHERE deleted_at IS NULL')?.cnt ?? 0;
+      this.db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM components WHERE user_id = ? AND deleted_at IS NULL', userId)?.cnt ?? 0;
     const lowStockCount =
       this.db.get<{ cnt: number }>(
-        'SELECT COUNT(*) as cnt FROM components WHERE deleted_at IS NULL AND quantity IS NOT NULL AND min_stock IS NOT NULL AND quantity <= min_stock',
+        'SELECT COUNT(*) as cnt FROM components WHERE user_id = ? AND deleted_at IS NULL AND quantity IS NOT NULL AND min_stock IS NOT NULL AND quantity <= min_stock',
+        userId,
       )?.cnt ?? 0;
     const missingDatasheetCount =
       this.db.get<{ cnt: number }>(
-        'SELECT COUNT(*) as cnt FROM components c WHERE c.deleted_at IS NULL AND c.needs_datasheet = 1 AND NOT EXISTS (SELECT 1 FROM datasheets d WHERE d.component_id = c.id AND d.deleted_at IS NULL)',
+        'SELECT COUNT(*) as cnt FROM components c WHERE c.user_id = ? AND c.deleted_at IS NULL AND c.needs_datasheet = 1 AND NOT EXISTS (SELECT 1 FROM datasheets d WHERE d.user_id = c.user_id AND d.component_id = c.id AND d.deleted_at IS NULL)',
+        userId,
       )?.cnt ?? 0;
     const needsVerificationCount =
       this.db.get<{ cnt: number }>(
-        'SELECT COUNT(*) as cnt FROM components WHERE deleted_at IS NULL AND needs_verification = 1',
+        'SELECT COUNT(*) as cnt FROM components WHERE user_id = ? AND deleted_at IS NULL AND needs_verification = 1',
+        userId,
       )?.cnt ?? 0;
     const totalDatasheets =
       this.db.get<{ cnt: number }>(
-        'SELECT COUNT(*) as cnt FROM datasheets d JOIN components c ON c.id = d.component_id WHERE d.deleted_at IS NULL AND c.deleted_at IS NULL',
+        'SELECT COUNT(*) as cnt FROM datasheets d JOIN components c ON c.id = d.component_id AND c.user_id = d.user_id WHERE d.user_id = ? AND d.deleted_at IS NULL AND c.deleted_at IS NULL',
+        userId,
       )?.cnt ?? 0;
     const totalImages =
       this.db.get<{ cnt: number }>(
-        'SELECT COUNT(*) as cnt FROM component_images i JOIN components c ON c.id = i.component_id WHERE c.deleted_at IS NULL',
+        'SELECT COUNT(*) as cnt FROM component_images i JOIN components c ON c.id = i.component_id AND c.user_id = i.user_id WHERE i.user_id = ? AND c.deleted_at IS NULL',
+        userId,
       )?.cnt ?? 0;
     const deletedComponents =
-      this.db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM components WHERE deleted_at IS NOT NULL')?.cnt ?? 0;
+      this.db.get<{ cnt: number }>('SELECT COUNT(*) as cnt FROM components WHERE user_id = ? AND deleted_at IS NOT NULL', userId)?.cnt ?? 0;
     const deletedDatasheets =
       this.db.get<{ cnt: number }>(
-        'SELECT COUNT(*) as cnt FROM datasheets d JOIN components c ON c.id = d.component_id WHERE d.deleted_at IS NOT NULL AND c.deleted_at IS NULL',
+        'SELECT COUNT(*) as cnt FROM datasheets d JOIN components c ON c.id = d.component_id AND c.user_id = d.user_id WHERE d.user_id = ? AND d.deleted_at IS NOT NULL AND c.deleted_at IS NULL',
+        userId,
       )?.cnt ?? 0;
 
     return {
