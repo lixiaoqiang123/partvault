@@ -1,0 +1,19 @@
+services:
+  partvault:
+    build: .
+    image: partvault:latest
+    container_name: partvault
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3080}:3080"
+    environment:
+      PORT: "3080"
+      DATA_DIR: /app/data
+      INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-}
+      COOKIE_SECURE: ${COOKIE_SECURE:-auto}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
+      MAX_DATASHEET_MB: ${MAX_DATASHEET_MB:-60}
+      MAX_IMAGE_MB: ${MAX_IMAGE_MB:-20}
+      MAX_EXCEL_MB: ${MAX_EXCEL_MB:-100}
+    volumes:
+      - ./data:/app/data

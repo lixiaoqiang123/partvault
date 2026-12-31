@@ -1,0 +1,17 @@
+{
+  "name": "partvault",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "shared",
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "dev:server": "npm --workspace=server run dev",
+    "dev:web": "npm --workspace=web run dev",
+    "build": "npm --workspace=shared run build && npm --workspace=server run build && npm --workspace=web run build",
+    "test": "npm --workspace=server run test",
+    "start": "npm --workspace=server run start"
+  }
+}
